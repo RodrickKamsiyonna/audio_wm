@@ -11,7 +11,7 @@ class Snake1d(nn.Module):
         self.log_alpha = nn.Parameter(torch.zeros(1, channels, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        alpha = self.log_alpha.exp().clamp(min=1e-2, max=1e2)
+        alpha = self.log_alpha.exp().clamp(min=1e-2, max=1e2).to(x.dtype)
         return x + (1.0 / alpha) * torch.sin(alpha * x).pow(2)
 
 
