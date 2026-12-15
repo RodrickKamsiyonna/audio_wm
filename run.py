@@ -38,7 +38,7 @@ def main() -> None:
         "--kl_target_weight", "2e-3",
         "--num_workers", "8",
         "--epochs", "400",
-        "--lr", "5e-3",
+        "--lr", "2e-4",
         "--eval_every", "6000",
         "--save_every", "6000",
         "--log_every", "10",
