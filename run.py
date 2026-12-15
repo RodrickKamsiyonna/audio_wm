@@ -34,7 +34,7 @@ def main() -> None:
         "--subset", subset,
         "--checkpoint_dir", checkpoint_dir,
         "--max_checkpoints", "3",
-        "--batch_size", "128",
+        "--batch_size", "16",
         "--kl_target_weight", "2e-3",
         "--num_workers", "8",
         "--epochs", "400",
