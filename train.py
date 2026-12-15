@@ -319,6 +319,7 @@ def train(cfg: TrainConfig) -> None:
                     total=f"{metrics['total']:.3f}",
                     pred=f"{metrics['pred']:.3f}",
                     sigreg=f"{metrics['sigreg']:.3f}",
+                    kl=f"{metrics['kl']:.3f}",
                     adv=f"{metrics['adv']:.3f}",
                     feat=f"{metrics['feat']:.3f}",
                     disc=f"{metrics['disc']:.3f}",
