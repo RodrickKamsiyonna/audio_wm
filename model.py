@@ -330,11 +330,13 @@ class AudioWorldModel(nn.Module):
         u_next = u[:, 1:, :]
         action, mu, logvar = self.idm(u_curr, u_next)
         u_pred = self.predictor(u_curr, action)
-        wav_recon = self.decoder(u)
+        u_dec = torch.cat([u[:, :1, :], u_pred], dim=1)
+        wav_recon = self.decoder(u_dec)
         return {
             "u": u,
             "u_next": u_next,
             "u_pred": u_pred,
+            "u_dec": u_dec,
             "action": action,
             "mu": mu,
             "logvar": logvar,

@@ -37,7 +37,10 @@ class TrainConfig:
     kl_target_weight: float = 2e-3
     kl_warmup_steps: int = 3000
     kl_free_bits: float = 0.1
-    recon_weight: float = 0.05
+    adv_weight: float = 1.0
+    feat_weight: float = 1.0
+    disc_lr: float = 2e-4
+    disc_filters: int = 32
     eval_every: int = 6000
     save_every: int = 6000
     log_every: int = 10

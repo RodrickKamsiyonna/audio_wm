@@ -14,7 +14,7 @@ from tqdm import tqdm
 
 from config import TrainConfig, parse_args
 from data import create_dataloaders, get_fixed_val_batch
-from losses import AudioWorldModelLoss
+from losses import AudioWorldModelLoss, MultiScaleSTFTDiscriminator
 from model import AudioWorldModel
 from planning import run_planning_eval
 
@@ -78,8 +78,11 @@ def prune_old_checkpoints(ckpt_dir: Path, max_keep: int) -> None:
 def save_checkpoint(
     path: Path,
     raw_model: nn.Module,
+    raw_disc: nn.Module,
     optimizer: torch.optim.Optimizer,
+    optimizer_d: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler,
+    scaler_d: torch.amp.GradScaler,
     step: int,
     epoch: int,
     cfg: TrainConfig,
@@ -89,8 +92,11 @@ def save_checkpoint(
     torch.save(
         {
             "model": raw_model.state_dict(),
+            "discriminator": raw_disc.state_dict(),
             "optimizer": optimizer.state_dict(),
+            "optimizer_d": optimizer_d.state_dict(),
             "scaler": scaler.state_dict(),
+            "scaler_d": scaler_d.state_dict(),
             "step": step,
             "epoch": epoch,
             "config": vars(cfg),
@@ -103,15 +109,24 @@ def save_checkpoint(
 def load_checkpoint(
     path: Path,
     raw_model: nn.Module,
+    raw_disc: nn.Module,
     optimizer: torch.optim.Optimizer,
+    optimizer_d: torch.optim.Optimizer,
     scaler: torch.amp.GradScaler,
+    scaler_d: torch.amp.GradScaler,
     device: torch.device,
 ) -> Tuple[int, int]:
     ckpt = torch.load(path, map_location=device, weights_only=False)
     raw_model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(ckpt["optimizer"])
+    if "discriminator" in ckpt and ckpt["discriminator"]:
+        raw_disc.load_state_dict(ckpt["discriminator"])
+    if "optimizer_d" in ckpt and ckpt["optimizer_d"]:
+        optimizer_d.load_state_dict(ckpt["optimizer_d"])
     if "scaler" in ckpt and ckpt["scaler"]:
         scaler.load_state_dict(ckpt["scaler"])
+    if "scaler_d" in ckpt and ckpt["scaler_d"]:
+        scaler_d.load_state_dict(ckpt["scaler_d"])
     return int(ckpt.get("step", 0)), int(ckpt.get("epoch", 0))
 
 
@@ -135,13 +150,19 @@ def train(cfg: TrainConfig) -> None:
         idm_hidden=cfg.idm_hidden,
     ).to(device)
 
+    discriminator = MultiScaleSTFTDiscriminator(
+        filters=cfg.disc_filters,
+    ).to(device)
+
     if world_size > 1 and device.type == "cuda":
         model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
 
     raw_model = model
+    raw_disc = discriminator
     if world_size > 1:
         ddp_kwargs = {"device_ids": [local_rank], "output_device": local_rank} if device.type == "cuda" else {}
         model = DDP(model, find_unused_parameters=False, **ddp_kwargs)
+        discriminator = DDP(discriminator, find_unused_parameters=False, **ddp_kwargs)
 
     criterion = AudioWorldModelLoss(cfg).to(device)
     optimizer = torch.optim.AdamW(
@@ -150,11 +171,18 @@ def train(cfg: TrainConfig) -> None:
         betas=(0.9, 0.98),
         weight_decay=cfg.weight_decay,
     )
+    optimizer_d = torch.optim.AdamW(
+        discriminator.parameters(),
+        lr=cfg.disc_lr,
+        betas=(0.5, 0.9),
+        weight_decay=cfg.weight_decay,
+    )
 
     use_amp = device.type == "cuda"
     use_bf16 = use_amp and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and not use_bf16))
+    scaler_d = torch.amp.GradScaler("cuda", enabled=(use_amp and not use_bf16))
 
     steps_per_epoch = len(train_loader)
     total_steps = cfg.max_steps if cfg.max_steps > 0 else cfg.epochs * steps_per_epoch
@@ -164,7 +192,16 @@ def train(cfg: TrainConfig) -> None:
     ckpt_dir = Path(cfg.checkpoint_dir)
     resume_file = Path(cfg.resume_path) if cfg.resume_path else ckpt_dir / "latest.pt"
     if (cfg.resume or cfg.resume_path) and resume_file.exists():
-        step, start_epoch = load_checkpoint(resume_file, raw_model, optimizer, scaler, device)
+        step, start_epoch = load_checkpoint(
+            resume_file,
+            raw_model,
+            raw_disc,
+            optimizer,
+            optimizer_d,
+            scaler,
+            scaler_d,
+            device,
+        )
         if is_main:
             print(f"Resumed from {resume_file} at step={step}, epoch={start_epoch}")
 
@@ -178,23 +215,35 @@ def train(cfg: TrainConfig) -> None:
             resume="allow",
         )
         total_params = sum(p.numel() for p in raw_model.parameters())
+        disc_params = sum(p.numel() for p in raw_disc.parameters())
         wandb_run.summary["total_params"] = total_params
+        wandb_run.summary["disc_params"] = disc_params
 
     if is_main:
         total_params = sum(p.numel() for p in raw_model.parameters())
+        disc_params = sum(p.numel() for p in raw_disc.parameters())
         print(
             f"World size: {world_size} | Device: {device} | AMP: {amp_dtype if use_amp else 'off'} | "
-            f"Parameters: {total_params:,}"
+            f"Model params: {total_params:,} | MS-STFTD params: {disc_params:,}"
         )
 
     model.train()
+    discriminator.train()
     stop_training = False
 
     for epoch in range(start_epoch, cfg.epochs):
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
 
-        epoch_sums: Dict[str, float] = {"total": 0.0, "pred": 0.0, "sigreg": 0.0, "kl": 0.0, "recon": 0.0}
+        epoch_sums: Dict[str, float] = {
+            "total": 0.0,
+            "pred": 0.0,
+            "sigreg": 0.0,
+            "kl": 0.0,
+            "adv": 0.0,
+            "feat": 0.0,
+            "disc": 0.0,
+        }
         epoch_batches = 0
 
         pbar = tqdm(
@@ -210,19 +259,54 @@ def train(cfg: TrainConfig) -> None:
 
             wav = wav.to(device, non_blocking=True)
             lr = get_lr(step, total_steps, cfg)
+            disc_lr = cfg.disc_lr * (lr / max(cfg.lr, 1e-12))
             for pg in optimizer.param_groups:
                 pg["lr"] = lr
+            for pg in optimizer_d.param_groups:
+                pg["lr"] = disc_lr
 
-            optimizer.zero_grad(set_to_none=True)
+            # 1. Generator forward (encoder -> IDM -> predictor -> decoder on [u_0, u_pred])
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 outputs = model(wav)
-                loss, metrics = criterion(outputs, wav, step)
+                wav_fake = outputs["wav_recon"]
+
+            # 2. Discriminator (MS-STFTD) step
+            optimizer_d.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                b = wav.size(0)
+                wav_both = torch.cat([wav, wav_fake.detach()], dim=0)
+                logits_both, _ = discriminator(wav_both)
+                logits_real = [l[:b] for l in logits_both]
+                logits_fake_d = [l[b:] for l in logits_both]
+                disc_loss = criterion.discriminator_loss(logits_real, logits_fake_d)
+
+            scaler_d.scale(disc_loss).backward()
+            scaler_d.unscale_(optimizer_d)
+            disc_grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(discriminator.parameters(), cfg.grad_clip).item()
+            )
+            scaler_d.step(optimizer_d)
+            scaler_d.update()
+
+            # 3. Generator step (freeze discriminator params; bypass DDP reducer on frozen raw_disc)
+            for p in raw_disc.parameters():
+                p.requires_grad_(False)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                with torch.no_grad():
+                    _, fmaps_real = raw_disc(wav)
+                logits_fake_g, fmaps_fake = raw_disc(wav_fake)
+                loss, metrics = criterion(outputs, logits_fake_g, fmaps_real, fmaps_fake, step)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item())
             scaler.step(optimizer)
             scaler.update()
+            for p in raw_disc.parameters():
+                p.requires_grad_(True)
+
+            metrics["disc"] = float(disc_loss.detach().item())
 
             step += 1
             epoch_batches += 1
@@ -235,8 +319,9 @@ def train(cfg: TrainConfig) -> None:
                     total=f"{metrics['total']:.3f}",
                     pred=f"{metrics['pred']:.3f}",
                     sigreg=f"{metrics['sigreg']:.3f}",
-                    kl=f"{metrics['kl']:.3f}",
-                    recon=f"{metrics['recon']:.3f}",
+                    adv=f"{metrics['adv']:.3f}",
+                    feat=f"{metrics['feat']:.3f}",
+                    disc=f"{metrics['disc']:.3f}",
                 )
                 if wandb_run is not None and (step % cfg.log_every == 0 or step == 1):
                     wandb_run.log(
@@ -246,11 +331,13 @@ def train(cfg: TrainConfig) -> None:
                             "train/sigreg": metrics["sigreg"],
                             "train/kl": metrics["kl"],
                             "train/kl_weight": metrics["kl_weight"],
-                            "train/recon": metrics["recon"],
-                            "train/stft": metrics["stft"],
-                            "train/mel": metrics["mel"],
+                            "train/adv": metrics["adv"],
+                            "train/feat": metrics["feat"],
+                            "train/disc": metrics["disc"],
                             "train/lr": lr,
+                            "train/disc_lr": disc_lr,
                             "train/grad_norm": grad_norm,
+                            "train/disc_grad_norm": disc_grad_norm,
                             "train/epoch": epoch + epoch_batches / max(1, steps_per_epoch),
                         },
                         step=step,
@@ -278,8 +365,30 @@ def train(cfg: TrainConfig) -> None:
 
             if cfg.save_every > 0 and step % cfg.save_every == 0:
                 if is_main:
-                    save_checkpoint(ckpt_dir / "latest.pt", raw_model, optimizer, scaler, step, epoch, cfg)
-                    save_checkpoint(ckpt_dir / f"step_{step:07d}.pt", raw_model, optimizer, scaler, step, epoch, cfg)
+                    save_checkpoint(
+                        ckpt_dir / "latest.pt",
+                        raw_model,
+                        raw_disc,
+                        optimizer,
+                        optimizer_d,
+                        scaler,
+                        scaler_d,
+                        step,
+                        epoch,
+                        cfg,
+                    )
+                    save_checkpoint(
+                        ckpt_dir / f"step_{step:07d}.pt",
+                        raw_model,
+                        raw_disc,
+                        optimizer,
+                        optimizer_d,
+                        scaler,
+                        scaler_d,
+                        step,
+                        epoch,
+                        cfg,
+                    )
                     prune_old_checkpoints(ckpt_dir, cfg.max_checkpoints)
                 if world_size > 1:
                     dist.barrier()
@@ -289,9 +398,21 @@ def train(cfg: TrainConfig) -> None:
             print(
                 f"Epoch {epoch + 1}/{cfg.epochs} summary | "
                 f"total={avg['total']:.4f} pred={avg['pred']:.4f} "
-                f"sigreg={avg['sigreg']:.4f} kl={avg['kl']:.4f} recon={avg['recon']:.4f}"
+                f"sigreg={avg['sigreg']:.4f} kl={avg['kl']:.4f} "
+                f"adv={avg['adv']:.4f} feat={avg['feat']:.4f} disc={avg['disc']:.4f}"
             )
-            save_checkpoint(ckpt_dir / "latest.pt", raw_model, optimizer, scaler, step, epoch + 1, cfg)
+            save_checkpoint(
+                ckpt_dir / "latest.pt",
+                raw_model,
+                raw_disc,
+                optimizer,
+                optimizer_d,
+                scaler,
+                scaler_d,
+                step,
+                epoch + 1,
+                cfg,
+            )
 
         if world_size > 1:
             dist.barrier()
@@ -300,7 +421,18 @@ def train(cfg: TrainConfig) -> None:
             break
 
     if is_main:
-        save_checkpoint(ckpt_dir / "latest.pt", raw_model, optimizer, scaler, step, cfg.epochs, cfg)
+        save_checkpoint(
+            ckpt_dir / "latest.pt",
+            raw_model,
+            raw_disc,
+            optimizer,
+            optimizer_d,
+            scaler,
+            scaler_d,
+            step,
+            cfg.epochs,
+            cfg,
+        )
         if wandb_run is not None:
             wandb_run.finish()
 
