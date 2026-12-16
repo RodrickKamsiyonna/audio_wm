@@ -1,4 +1,4 @@
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -389,10 +389,11 @@ class AudioWorldModelLoss(nn.Module):
         self,
         outputs: Dict[str, torch.Tensor],
         wav_target: torch.Tensor,
-        logits_fake: List[torch.Tensor],
-        fmaps_real: List[List[torch.Tensor]],
-        fmaps_fake: List[List[torch.Tensor]],
+        logits_fake: Optional[List[torch.Tensor]],
+        fmaps_real: Optional[List[List[torch.Tensor]]],
+        fmaps_fake: Optional[List[List[torch.Tensor]]],
         step: int,
+        gan_scale: float = 1.0,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         pred_loss = F.mse_loss(outputs["u_pred"].float(), outputs["u_next"].float())
         sigreg_loss = self.sigreg(outputs["u"])
@@ -400,15 +401,19 @@ class AudioWorldModelLoss(nn.Module):
         kl_weight = self.kl.get_weight(step)
         stft_loss, mel_loss = self.spec_recon(outputs["wav_recon"], wav_target)
         recon_loss = stft_loss + mel_loss
-        adv_loss = generator_hinge_loss(logits_fake)
-        feat_loss = feature_matching_loss(fmaps_real, fmaps_fake)
+        if gan_scale > 0.0 and logits_fake is not None and fmaps_real is not None and fmaps_fake is not None:
+            adv_loss = generator_hinge_loss(logits_fake)
+            feat_loss = feature_matching_loss(fmaps_real, fmaps_fake)
+        else:
+            adv_loss = torch.zeros((), device=pred_loss.device, dtype=torch.float32)
+            feat_loss = torch.zeros((), device=pred_loss.device, dtype=torch.float32)
         total_loss = (
             self.pred_weight * pred_loss
             + self.sigreg_weight * sigreg_loss
             + kl_weight * kl_loss
             + self.recon_weight * recon_loss
-            + self.adv_weight * adv_loss
-            + self.feat_weight * feat_loss
+            + (self.adv_weight * gan_scale) * adv_loss
+            + (self.feat_weight * gan_scale) * feat_loss
         )
         metrics = {
             "total": total_loss.detach(),
@@ -416,6 +421,7 @@ class AudioWorldModelLoss(nn.Module):
             "sigreg": sigreg_loss.detach(),
             "kl": kl_loss.detach(),
             "kl_weight": total_loss.new_tensor(kl_weight),
+            "gan_scale": total_loss.new_tensor(gan_scale),
             "recon": recon_loss.detach(),
             "stft": stft_loss.detach(),
             "mel": mel_loss.detach(),

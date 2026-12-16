@@ -250,6 +250,9 @@ def train(cfg: TrainConfig) -> None:
     model.train()
     discriminator.train()
     stop_training = False
+    zero_scalar = torch.zeros((), device=device, dtype=torch.float32)
+    last_disc_loss = zero_scalar
+    last_disc_grad_norm = zero_scalar
 
     for epoch in range(start_epoch, cfg.epochs):
         if train_sampler is not None:
@@ -286,41 +289,79 @@ def train(cfg: TrainConfig) -> None:
                 wav_fake = outputs["wav_recon"]
                 wav_target = outputs["wav_target"]
 
-            # 2. Discriminator (MS-STFTD) step
-            optimizer_d.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                b = wav_target.size(0)
-                wav_both = torch.cat([wav_target, wav_fake.detach()], dim=0)
-                logits_both, _ = discriminator(wav_both)
-                logits_real = [l[:b] for l in logits_both]
-                logits_fake_d = [l[b:] for l in logits_both]
-                disc_loss = criterion.discriminator_loss(logits_real, logits_fake_d)
+            gan_active = step >= cfg.disc_start_step and (cfg.adv_weight > 0.0 or cfg.feat_weight > 0.0)
+            if gan_active:
+                gan_scale = (
+                    1.0
+                    if cfg.disc_warmup_steps <= 0
+                    else min(1.0, float(step - cfg.disc_start_step + 1) / float(cfg.disc_warmup_steps))
+                )
+            else:
+                gan_scale = 0.0
 
-            scaler_d.scale(disc_loss).backward()
-            scaler_d.unscale_(optimizer_d)
-            disc_grad_norm = torch.nn.utils.clip_grad_norm_(discriminator.parameters(), cfg.grad_clip)
-            scaler_d.step(optimizer_d)
-            scaler_d.update()
+            # 2. Discriminator (MS-STFTD) step (starts at disc_start_step, throttled by disc_update_every)
+            if gan_active and ((step - cfg.disc_start_step) % max(1, cfg.disc_update_every) == 0):
+                optimizer_d.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                    b = wav_target.size(0)
+                    wav_both = torch.cat([wav_target, wav_fake.detach()], dim=0)
+                    logits_both, _ = discriminator(wav_both)
+                    logits_real = [l[:b] for l in logits_both]
+                    logits_fake_d = [l[b:] for l in logits_both]
+                    disc_loss = criterion.discriminator_loss(logits_real, logits_fake_d)
+
+                scaler_d.scale(disc_loss).backward()
+                scaler_d.unscale_(optimizer_d)
+                disc_grad_norm = torch.nn.utils.clip_grad_norm_(discriminator.parameters(), cfg.grad_clip)
+                scaler_d.step(optimizer_d)
+                scaler_d.update()
+                last_disc_loss = disc_loss.detach()
+                last_disc_grad_norm = disc_grad_norm.detach()
+            elif not gan_active:
+                last_disc_loss = zero_scalar
+                last_disc_grad_norm = zero_scalar
 
             # 3. Generator step (freeze discriminator params; bypass DDP reducer on frozen raw_disc)
-            for p in raw_disc.parameters():
-                p.requires_grad_(False)
             optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                with torch.no_grad():
-                    _, fmaps_real = raw_disc(wav_target)
-                logits_fake_g, fmaps_fake = raw_disc(wav_fake)
-                loss, metrics = criterion(outputs, wav_target, logits_fake_g, fmaps_real, fmaps_fake, step)
+            if gan_active:
+                for p in raw_disc.parameters():
+                    p.requires_grad_(False)
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                    with torch.no_grad():
+                        _, fmaps_real = raw_disc(wav_target)
+                    logits_fake_g, fmaps_fake = raw_disc(wav_fake)
+                    loss, metrics = criterion(
+                        outputs,
+                        wav_target,
+                        logits_fake_g,
+                        fmaps_real,
+                        fmaps_fake,
+                        step,
+                        gan_scale=gan_scale,
+                    )
+            else:
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                    loss, metrics = criterion(
+                        outputs,
+                        wav_target,
+                        None,
+                        None,
+                        None,
+                        step,
+                        gan_scale=0.0,
+                    )
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             scaler.step(optimizer)
             scaler.update()
-            for p in raw_disc.parameters():
-                p.requires_grad_(True)
+            if gan_active:
+                for p in raw_disc.parameters():
+                    p.requires_grad_(True)
 
-            metrics["disc"] = disc_loss.detach()
+            metrics["disc"] = last_disc_loss
+            disc_grad_norm = last_disc_grad_norm
 
             step += 1
             epoch_batches += 1
@@ -350,6 +391,7 @@ def train(cfg: TrainConfig) -> None:
                             "train/sigreg": m_val["sigreg"],
                             "train/kl": m_val["kl"],
                             "train/kl_weight": m_val["kl_weight"],
+                            "train/gan_scale": m_val["gan_scale"],
                             "train/recon": m_val["recon"],
                             "train/stft": m_val["stft"],
                             "train/mel": m_val["mel"],
