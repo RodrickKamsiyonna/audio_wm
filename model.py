@@ -11,8 +11,10 @@ class Snake1d(nn.Module):
         self.log_alpha = nn.Parameter(torch.zeros(1, channels, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        alpha = self.log_alpha.exp().clamp(min=1e-2, max=1e2).to(x.dtype)
-        return x + (1.0 / alpha) * torch.sin(alpha * x).pow(2)
+        x_f = x.float()
+        alpha = self.log_alpha.float().exp().clamp(min=1e-2, max=1e2)
+        out = x_f + (1.0 / alpha) * torch.sin(alpha * x_f).pow(2)
+        return out.to(x.dtype)
 
 
 class AudioEncoder(nn.Module):
@@ -340,10 +342,19 @@ class AudioWorldModel(nn.Module):
         b, t_5, _ = u_dec.shape
         frame_stride = self.decoder.frame_stride
         if decode_frames > 0 and decode_frames < t_5:
+            frame_energy = (
+                wav[:, :, : t_5 * frame_stride]
+                .view(b, t_5, frame_stride)
+                .abs()
+                .amax(dim=-1)
+            )
+            frame_pos = torch.arange(1, t_5 + 1, device=u.device)[None, :]
+            valid_frames = ((frame_energy > 1e-5) * frame_pos).amax(dim=-1)
+            max_start = (valid_frames - decode_frames).clamp(min=0, max=t_5 - decode_frames)
             if self.training:
-                starts = torch.randint(0, t_5 - decode_frames + 1, (b,), device=u.device)
+                starts = (torch.rand(b, device=u.device) * (max_start + 1).float()).long()
             else:
-                starts = torch.full((b,), (t_5 - decode_frames) // 2, device=u.device, dtype=torch.long)
+                starts = max_start // 2
             batch_idx = torch.arange(b, device=u.device)[:, None]
             frame_idx = starts[:, None] + torch.arange(decode_frames, device=u.device)[None, :]
             u_dec_slice = u_dec[batch_idx, frame_idx]

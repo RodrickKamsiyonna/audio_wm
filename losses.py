@@ -114,11 +114,8 @@ class MultiResolutionSTFTLoss(nn.Module):
                 xy_stft = torch.stft(xy, n_fft, hop_length=hop, win_length=win_len, window=window, return_complex=True)
                 xy_mag = torch.sqrt(xy_stft.real.pow(2) + xy_stft.imag.pow(2) + 1e-7)
                 x_mag, y_mag = xy_mag[:b], xy_mag[b:]
-                sc = (
-                    torch.norm(y_mag - x_mag, p="fro", dim=(-2, -1))
-                    / torch.norm(y_mag, p="fro", dim=(-2, -1)).clamp(min=1e-7)
-                ).mean()
-                mag_l1 = F.l1_loss(torch.log(x_mag + 1e-7), torch.log(y_mag + 1e-7))
+                sc = torch.norm(y_mag - x_mag, p="fro") / torch.norm(y_mag, p="fro").clamp(min=1e-5)
+                mag_l1 = F.l1_loss(torch.log(x_mag.clamp(min=1e-5)), torch.log(y_mag.clamp(min=1e-5)))
                 total = total + sc + mag_l1
             return total / len(self.fft_sizes)
 
@@ -198,11 +195,8 @@ class SpectrogramReconstructionLoss(nn.Module):
                 xy_mag = torch.sqrt(xy_stft.real.pow(2) + xy_stft.imag.pow(2) + 1e-7)
                 x_mag, y_mag = xy_mag[:b], xy_mag[b:]
                 if n_fft in self.stft_fft_set:
-                    sc = (
-                        torch.norm(y_mag - x_mag, p="fro", dim=(-2, -1))
-                        / torch.norm(y_mag, p="fro", dim=(-2, -1)).clamp(min=1e-7)
-                    ).mean()
-                    mag_l1 = F.l1_loss(torch.log(x_mag + 1e-7), torch.log(y_mag + 1e-7))
+                    sc = torch.norm(y_mag - x_mag, p="fro") / torch.norm(y_mag, p="fro").clamp(min=1e-5)
+                    mag_l1 = F.l1_loss(torch.log(x_mag.clamp(min=1e-5)), torch.log(y_mag.clamp(min=1e-5)))
                     stft_total = stft_total + sc + mag_l1
                 if n_fft in self.mel_map:
                     mel_fb = getattr(self, f"mel_fb_{self.mel_map[n_fft]}")
