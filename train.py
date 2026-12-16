@@ -136,6 +136,9 @@ def train(cfg: TrainConfig) -> None:
     seed_everything(cfg.seed + rank)
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
 
     train_loader, train_sampler, val_ds = create_dataloaders(cfg, rank, world_size)
     fixed_val_wavs = get_fixed_val_batch(val_ds, cfg.plan_num_samples) if is_main else None
@@ -153,6 +156,8 @@ def train(cfg: TrainConfig) -> None:
     discriminator = MultiScaleSTFTDiscriminator(
         filters=cfg.disc_filters,
     ).to(device)
+    if device.type == "cuda":
+        discriminator = discriminator.to(memory_format=torch.channels_last)
 
     if world_size > 1 and device.type == "cuda":
         model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
@@ -165,17 +170,20 @@ def train(cfg: TrainConfig) -> None:
         discriminator = DDP(discriminator, find_unused_parameters=False, **ddp_kwargs)
 
     criterion = AudioWorldModelLoss(cfg).to(device)
+    adamw_kwargs = {"fused": True} if device.type == "cuda" else {}
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=cfg.lr,
         betas=(0.9, 0.98),
         weight_decay=cfg.weight_decay,
+        **adamw_kwargs,
     )
     optimizer_d = torch.optim.AdamW(
         discriminator.parameters(),
         lr=cfg.disc_lr,
         betas=(0.5, 0.9),
         weight_decay=cfg.weight_decay,
+        **adamw_kwargs,
     )
 
     use_amp = device.type == "cuda"
@@ -205,6 +213,17 @@ def train(cfg: TrainConfig) -> None:
         if is_main:
             print(f"Resumed from {resume_file} at step={step}, epoch={start_epoch}")
 
+    if cfg.compile and device.type == "cuda":
+        torch._dynamo.config.cache_size_limit = max(64, torch._dynamo.config.cache_size_limit)
+        if hasattr(torch._dynamo.config, "recompile_limit"):
+            torch._dynamo.config.recompile_limit = max(64, torch._dynamo.config.recompile_limit)
+        raw_model.encoder.compile()
+        raw_model.idm.compile()
+        raw_model.predictor.compile(dynamic=True)
+        raw_model.decoder.compile(dynamic=True)
+        for disc_scale in raw_disc.discriminators:
+            disc_scale._forward_convs = torch.compile(disc_scale._forward_convs, dynamic=True)
+
     wandb_run = None
     if is_main and wandb is not None and cfg.wandb_mode != "disabled":
         wandb_run = wandb.init(
@@ -224,6 +243,7 @@ def train(cfg: TrainConfig) -> None:
         disc_params = sum(p.numel() for p in raw_disc.parameters())
         print(
             f"World size: {world_size} | Device: {device} | AMP: {amp_dtype if use_amp else 'off'} | "
+            f"Compile: {cfg.compile and device.type == 'cuda'} | Decode frames: {cfg.decode_frames or 'full'} | "
             f"Model params: {total_params:,} | MS-STFTD params: {disc_params:,}"
         )
 
@@ -235,14 +255,9 @@ def train(cfg: TrainConfig) -> None:
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
 
-        epoch_sums: Dict[str, float] = {
-            "total": 0.0,
-            "pred": 0.0,
-            "sigreg": 0.0,
-            "kl": 0.0,
-            "adv": 0.0,
-            "feat": 0.0,
-            "disc": 0.0,
+        epoch_sums: Dict[str, torch.Tensor] = {
+            k: torch.zeros((), device=device, dtype=torch.float32)
+            for k in ("total", "pred", "sigreg", "kl", "recon", "stft", "mel", "adv", "feat", "disc")
         }
         epoch_batches = 0
 
@@ -265,16 +280,17 @@ def train(cfg: TrainConfig) -> None:
             for pg in optimizer_d.param_groups:
                 pg["lr"] = disc_lr
 
-            # 1. Generator forward (encoder -> IDM -> predictor -> decoder on [u_0, u_pred])
+            # 1. Generator forward (encoder -> IDM -> predictor -> windowed decoder on [u_0, u_pred])
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                outputs = model(wav)
+                outputs = model(wav, decode_frames=cfg.decode_frames)
                 wav_fake = outputs["wav_recon"]
+                wav_target = outputs["wav_target"]
 
             # 2. Discriminator (MS-STFTD) step
             optimizer_d.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                b = wav.size(0)
-                wav_both = torch.cat([wav, wav_fake.detach()], dim=0)
+                b = wav_target.size(0)
+                wav_both = torch.cat([wav_target, wav_fake.detach()], dim=0)
                 logits_both, _ = discriminator(wav_both)
                 logits_real = [l[:b] for l in logits_both]
                 logits_fake_d = [l[b:] for l in logits_both]
@@ -282,9 +298,7 @@ def train(cfg: TrainConfig) -> None:
 
             scaler_d.scale(disc_loss).backward()
             scaler_d.unscale_(optimizer_d)
-            disc_grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(discriminator.parameters(), cfg.grad_clip).item()
-            )
+            disc_grad_norm = torch.nn.utils.clip_grad_norm_(discriminator.parameters(), cfg.grad_clip)
             scaler_d.step(optimizer_d)
             scaler_d.update()
 
@@ -294,51 +308,58 @@ def train(cfg: TrainConfig) -> None:
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 with torch.no_grad():
-                    _, fmaps_real = raw_disc(wav)
+                    _, fmaps_real = raw_disc(wav_target)
                 logits_fake_g, fmaps_fake = raw_disc(wav_fake)
-                loss, metrics = criterion(outputs, logits_fake_g, fmaps_real, fmaps_fake, step)
+                loss, metrics = criterion(outputs, wav_target, logits_fake_g, fmaps_real, fmaps_fake, step)
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip).item())
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             scaler.step(optimizer)
             scaler.update()
             for p in raw_disc.parameters():
                 p.requires_grad_(True)
 
-            metrics["disc"] = float(disc_loss.detach().item())
+            metrics["disc"] = disc_loss.detach()
 
             step += 1
             epoch_batches += 1
             for k in epoch_sums:
-                epoch_sums[k] += metrics[k]
+                epoch_sums[k] = epoch_sums[k] + metrics[k]
 
-            if is_main:
+            if is_main and (step % cfg.log_every == 0 or step == 1):
+                m_val = {k: float(v.item()) for k, v in metrics.items()}
+                g_norm = float(grad_norm.item())
+                dg_norm = float(disc_grad_norm.item())
                 pbar.set_postfix(
                     step=step,
-                    total=f"{metrics['total']:.3f}",
-                    pred=f"{metrics['pred']:.3f}",
-                    sigreg=f"{metrics['sigreg']:.3f}",
-                    kl=f"{metrics['kl']:.3f}",
-                    adv=f"{metrics['adv']:.3f}",
-                    feat=f"{metrics['feat']:.3f}",
-                    disc=f"{metrics['disc']:.3f}",
+                    total=f"{m_val['total']:.3f}",
+                    pred=f"{m_val['pred']:.3f}",
+                    sigreg=f"{m_val['sigreg']:.3f}",
+                    kl=f"{m_val['kl']:.3f}",
+                    recon=f"{m_val['recon']:.3f}",
+                    adv=f"{m_val['adv']:.3f}",
+                    feat=f"{m_val['feat']:.3f}",
+                    disc=f"{m_val['disc']:.3f}",
                 )
-                if wandb_run is not None and (step % cfg.log_every == 0 or step == 1):
+                if wandb_run is not None:
                     wandb_run.log(
                         {
-                            "train/total": metrics["total"],
-                            "train/pred": metrics["pred"],
-                            "train/sigreg": metrics["sigreg"],
-                            "train/kl": metrics["kl"],
-                            "train/kl_weight": metrics["kl_weight"],
-                            "train/adv": metrics["adv"],
-                            "train/feat": metrics["feat"],
-                            "train/disc": metrics["disc"],
+                            "train/total": m_val["total"],
+                            "train/pred": m_val["pred"],
+                            "train/sigreg": m_val["sigreg"],
+                            "train/kl": m_val["kl"],
+                            "train/kl_weight": m_val["kl_weight"],
+                            "train/recon": m_val["recon"],
+                            "train/stft": m_val["stft"],
+                            "train/mel": m_val["mel"],
+                            "train/adv": m_val["adv"],
+                            "train/feat": m_val["feat"],
+                            "train/disc": m_val["disc"],
                             "train/lr": lr,
                             "train/disc_lr": disc_lr,
-                            "train/grad_norm": grad_norm,
-                            "train/disc_grad_norm": disc_grad_norm,
+                            "train/grad_norm": g_norm,
+                            "train/disc_grad_norm": dg_norm,
                             "train/epoch": epoch + epoch_batches / max(1, steps_per_epoch),
                         },
                         step=step,
@@ -395,11 +416,11 @@ def train(cfg: TrainConfig) -> None:
                     dist.barrier()
 
         if is_main and epoch_batches > 0:
-            avg = {k: v / epoch_batches for k, v in epoch_sums.items()}
+            avg = {k: float(v.item()) / epoch_batches for k, v in epoch_sums.items()}
             print(
                 f"Epoch {epoch + 1}/{cfg.epochs} summary | "
                 f"total={avg['total']:.4f} pred={avg['pred']:.4f} "
-                f"sigreg={avg['sigreg']:.4f} kl={avg['kl']:.4f} "
+                f"sigreg={avg['sigreg']:.4f} kl={avg['kl']:.4f} recon={avg['recon']:.4f} "
                 f"adv={avg['adv']:.4f} feat={avg['feat']:.4f} disc={avg['disc']:.4f}"
             )
             save_checkpoint(

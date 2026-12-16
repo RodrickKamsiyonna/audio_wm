@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 import random
@@ -160,6 +161,50 @@ def load_waveform(path: str, target_sr: int) -> torch.Tensor:
     return wav.squeeze(0)
 
 
+def load_waveform_crop(
+    path: str,
+    target_sr: int,
+    crop_samples: int,
+    is_train: bool,
+) -> torch.Tensor:
+    if sf is not None:
+        with sf.SoundFile(path) as f:
+            sr = f.samplerate
+            total_frames = f.frames
+            if sr == target_sr:
+                needed = crop_samples
+            else:
+                needed = int(math.ceil(crop_samples * sr / target_sr)) + 16
+            if total_frames > needed:
+                if is_train:
+                    start = torch.randint(0, total_frames - needed + 1, (1,)).item()
+                else:
+                    start = (total_frames - needed) // 2
+                f.seek(start)
+                data = f.read(needed, dtype="float32", always_2d=True)
+            else:
+                data = f.read(dtype="float32", always_2d=True)
+        wav = torch.from_numpy(data.T)
+    else:
+        wav, sr = torchaudio.load(path)
+        wav = wav.float()
+    if wav.size(0) > 1:
+        wav = wav.mean(dim=0, keepdim=True)
+    if sr != target_sr:
+        wav = torchaudio.functional.resample(wav, sr, target_sr)
+    wav = wav.squeeze(0)
+    length = wav.size(0)
+    if length > crop_samples:
+        if is_train:
+            start = torch.randint(0, length - crop_samples + 1, (1,)).item()
+        else:
+            start = (length - crop_samples) // 2
+        wav = wav[start : start + crop_samples]
+    elif length < crop_samples:
+        wav = F.pad(wav, (0, crop_samples - length))
+    return wav
+
+
 class LibriSpeechCropDataset(Dataset):
     def __init__(
         self,
@@ -177,16 +222,12 @@ class LibriSpeechCropDataset(Dataset):
         return len(self.files)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
-        wav = load_waveform(self.files[idx], self.sample_rate)
-        length = wav.size(0)
-        if length > self.crop_samples:
-            if self.is_train:
-                start = torch.randint(0, length - self.crop_samples + 1, (1,)).item()
-            else:
-                start = (length - self.crop_samples) // 2
-            wav = wav[start : start + self.crop_samples]
-        elif length < self.crop_samples:
-            wav = F.pad(wav, (0, self.crop_samples - length))
+        wav = load_waveform_crop(
+            self.files[idx],
+            self.sample_rate,
+            self.crop_samples,
+            self.is_train,
+        )
         peak = wav.abs().max()
         if peak > 1e-6:
             wav = wav / peak
@@ -228,6 +269,9 @@ def create_dataloaders(
         if world_size > 1
         else None
     )
+    loader_kwargs = {}
+    if cfg.num_workers > 0:
+        loader_kwargs["prefetch_factor"] = 4
     train_loader = DataLoader(
         train_ds,
         batch_size=cfg.batch_size,
@@ -237,6 +281,7 @@ def create_dataloaders(
         pin_memory=True,
         drop_last=True,
         persistent_workers=(cfg.num_workers > 0),
+        **loader_kwargs,
     )
     return train_loader, train_sampler, val_ds
 

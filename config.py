@@ -11,6 +11,7 @@ class TrainConfig:
     max_checkpoints: int = 3
     sample_rate: int = 16000
     crop_samples: int = 128000
+    decode_frames: int = 10
     val_size: int = 16
     split_seed: int = 42
     latent_dim: int = 256
@@ -37,10 +38,12 @@ class TrainConfig:
     kl_target_weight: float = 2e-3
     kl_warmup_steps: int = 3000
     kl_free_bits: float = 0.1
+    recon_weight: float = 0.1
     adv_weight: float = 1.0
-    feat_weight: float = 1.0
+    feat_weight: float = 2.0
     disc_lr: float = 2e-4
     disc_filters: int = 32
+    compile: bool = True
     eval_every: int = 6000
     save_every: int = 6000
     log_every: int = 10
@@ -64,7 +67,7 @@ def parse_args() -> TrainConfig:
     for f in fields(TrainConfig):
         val = getattr(defaults, f.name)
         if f.type is bool:
-            parser.add_argument(f"--{f.name}", action="store_true", default=val)
+            parser.add_argument(f"--{f.name}", action=argparse.BooleanOptionalAction, default=val)
         else:
             parser.add_argument(f"--{f.name}", type=f.type, default=val)
     ns = parser.parse_args()

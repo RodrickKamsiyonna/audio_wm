@@ -135,14 +135,16 @@ class CausalSelfAttention(nn.Module):
             k = torch.cat([kv_cache[0], k], dim=2)
             v = torch.cat([kv_cache[1], v], dim=2)
         new_cache = (k, v)
-        if t == 1:
-            attn_mask = None
+        if kv_cache is None and t > 1:
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.0)
+        elif t == 1:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0)
         else:
             t_k = k.size(2)
             q_pos = torch.arange(offset, offset + t, device=x.device)[:, None]
             k_pos = torch.arange(t_k, device=x.device)[None, :]
             attn_mask = k_pos <= q_pos
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
         out = out.transpose(1, 2).contiguous().view(b, t, c)
         return self.proj(out), new_cache
 
@@ -270,6 +272,10 @@ class WaveformDecoder(nn.Module):
             (96, 64, 4, 2, 1),
             (64, 32, 15, 5, 5),
         ]
+        stride_prod = self.frame_group
+        for _, _, _, s, _ in stages:
+            stride_prod *= s
+        self.frame_stride = stride_prod
         self.ups = nn.ModuleList()
         self.resblocks = nn.ModuleList()
         for in_c, out_c, k, s, p in stages:
@@ -324,14 +330,33 @@ class AudioWorldModel(nn.Module):
         )
         self.decoder = WaveformDecoder(latent_dim=latent_dim)
 
-    def forward(self, wav: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def forward(self, wav: torch.Tensor, decode_frames: int = 0) -> Dict[str, torch.Tensor]:
         u = self.encoder(wav)
         u_curr = u[:, :-1, :]
         u_next = u[:, 1:, :]
         action, mu, logvar = self.idm(u_curr, u_next)
         u_pred = self.predictor(u_curr, action)
         u_dec = torch.cat([u[:, :1, :], u_pred], dim=1)
-        wav_recon = self.decoder(u_dec)
+        b, t_5, _ = u_dec.shape
+        frame_stride = self.decoder.frame_stride
+        if decode_frames > 0 and decode_frames < t_5:
+            if self.training:
+                starts = torch.randint(0, t_5 - decode_frames + 1, (b,), device=u.device)
+            else:
+                starts = torch.full((b,), (t_5 - decode_frames) // 2, device=u.device, dtype=torch.long)
+            batch_idx = torch.arange(b, device=u.device)[:, None]
+            frame_idx = starts[:, None] + torch.arange(decode_frames, device=u.device)[None, :]
+            u_dec_slice = u_dec[batch_idx, frame_idx]
+            wav_len = decode_frames * frame_stride
+            sample_idx = (
+                starts[:, None] * frame_stride
+                + torch.arange(wav_len, device=u.device)[None, :]
+            )
+            wav_target = wav.squeeze(1)[batch_idx, sample_idx].unsqueeze(1)
+            wav_recon = self.decoder(u_dec_slice)
+        else:
+            wav_recon = self.decoder(u_dec)
+            wav_target = wav[:, :, : wav_recon.size(-1)]
         return {
             "u": u,
             "u_next": u_next,
@@ -341,4 +366,5 @@ class AudioWorldModel(nn.Module):
             "mu": mu,
             "logvar": logvar,
             "wav_recon": wav_recon,
+            "wav_target": wav_target,
         }

@@ -64,6 +64,154 @@ class KLFreeBitsLoss(nn.Module):
             return torch.clamp(kl_dim_mean, min=self.free_bits).sum()
 
 
+def build_mel_filterbank(
+    sample_rate: int,
+    n_fft: int,
+    n_mels: int,
+    f_min: float = 0.0,
+    f_max: float = 8000.0,
+) -> torch.Tensor:
+    def hz_to_mel(hz: torch.Tensor) -> torch.Tensor:
+        return 2595.0 * torch.log10(1.0 + hz / 700.0)
+
+    def mel_to_hz(mel: torch.Tensor) -> torch.Tensor:
+        return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+    n_freqs = n_fft // 2 + 1
+    all_freqs = torch.linspace(0.0, sample_rate / 2.0, n_freqs)
+    m_min = hz_to_mel(torch.tensor(f_min))
+    m_max = hz_to_mel(torch.tensor(min(f_max, sample_rate / 2.0)))
+    m_pts = torch.linspace(m_min.item(), m_max.item(), n_mels + 2)
+    f_pts = mel_to_hz(m_pts)
+    f_diff = f_pts[1:] - f_pts[:-1]
+    slopes = f_pts.unsqueeze(0) - all_freqs.unsqueeze(1)
+    down_slopes = (-slopes[:, :-2]) / f_diff[:-1].clamp(min=1e-8).unsqueeze(0)
+    up_slopes = slopes[:, 2:] / f_diff[1:].clamp(min=1e-8).unsqueeze(0)
+    fb = torch.clamp(torch.minimum(down_slopes, up_slopes), min=0.0)
+    enorm = 2.0 / (f_pts[2 : n_mels + 2] - f_pts[:n_mels]).clamp(min=1e-8)
+    fb = fb * enorm.unsqueeze(0)
+    return fb.transpose(0, 1).contiguous()
+
+
+class MultiResolutionSTFTLoss(nn.Module):
+    def __init__(self, fft_sizes: Tuple[int, ...] = (256, 512, 1024, 2048)):
+        super().__init__()
+        self.fft_sizes = fft_sizes
+        self.hop_sizes = tuple(n // 4 for n in fft_sizes)
+        self.win_lengths = fft_sizes
+        for i, win_len in enumerate(self.win_lengths):
+            self.register_buffer(f"window_{i}", torch.hann_window(win_len), persistent=False)
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast(pred.device.type, enabled=False):
+            x = pred.float().squeeze(1)
+            y = target.float().squeeze(1)
+            b = x.size(0)
+            xy = torch.cat([x, y], dim=0)
+            total = x.new_tensor(0.0)
+            for i, (n_fft, hop, win_len) in enumerate(zip(self.fft_sizes, self.hop_sizes, self.win_lengths)):
+                window = getattr(self, f"window_{i}")
+                xy_stft = torch.stft(xy, n_fft, hop_length=hop, win_length=win_len, window=window, return_complex=True)
+                xy_mag = torch.sqrt(xy_stft.real.pow(2) + xy_stft.imag.pow(2) + 1e-7)
+                x_mag, y_mag = xy_mag[:b], xy_mag[b:]
+                sc = (
+                    torch.norm(y_mag - x_mag, p="fro", dim=(-2, -1))
+                    / torch.norm(y_mag, p="fro", dim=(-2, -1)).clamp(min=1e-7)
+                ).mean()
+                mag_l1 = F.l1_loss(torch.log(x_mag + 1e-7), torch.log(y_mag + 1e-7))
+                total = total + sc + mag_l1
+            return total / len(self.fft_sizes)
+
+
+class MultiScaleMelLoss(nn.Module):
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        scales: Tuple[Tuple[int, int], ...] = ((512, 40), (1024, 80), (2048, 128)),
+    ):
+        super().__init__()
+        self.scales = scales
+        for i, (n_fft, n_mels) in enumerate(scales):
+            self.register_buffer(f"window_{i}", torch.hann_window(n_fft), persistent=False)
+            self.register_buffer(
+                f"mel_fb_{i}",
+                build_mel_filterbank(sample_rate, n_fft, n_mels, f_min=0.0, f_max=sample_rate / 2.0),
+                persistent=False,
+            )
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast(pred.device.type, enabled=False):
+            x = pred.float().squeeze(1)
+            y = target.float().squeeze(1)
+            b = x.size(0)
+            xy = torch.cat([x, y], dim=0)
+            total = x.new_tensor(0.0)
+            for i, (n_fft, _) in enumerate(self.scales):
+                window = getattr(self, f"window_{i}")
+                mel_fb = getattr(self, f"mel_fb_{i}")
+                hop = n_fft // 4
+                xy_stft = torch.stft(xy, n_fft, hop_length=hop, win_length=n_fft, window=window, return_complex=True)
+                xy_mag = torch.sqrt(xy_stft.real.pow(2) + xy_stft.imag.pow(2) + 1e-7)
+                xy_mel = torch.matmul(mel_fb, xy_mag)
+                x_mel, y_mel = xy_mel[:b], xy_mel[b:]
+                total = total + F.l1_loss(torch.log(x_mel + 1e-5), torch.log(y_mel + 1e-5))
+            return total / len(self.scales)
+
+
+class SpectrogramReconstructionLoss(nn.Module):
+    """Combined Multi-Resolution STFT + Multi-Scale Mel loss sharing STFTs across overlapping FFT sizes."""
+
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        stft_fft_sizes: Tuple[int, ...] = (256, 512, 1024, 2048),
+        mel_scales: Tuple[Tuple[int, int], ...] = ((512, 40), (1024, 80), (2048, 128)),
+    ):
+        super().__init__()
+        self.stft_fft_sizes = stft_fft_sizes
+        self.mel_scales = mel_scales
+        self.mel_map = {n_fft: idx for idx, (n_fft, _) in enumerate(mel_scales)}
+        all_ffts = tuple(dict.fromkeys((*stft_fft_sizes, *(n for n, _ in mel_scales))))
+        self.all_ffts = all_ffts
+        self.stft_fft_set = set(stft_fft_sizes)
+        for n_fft in all_ffts:
+            self.register_buffer(f"window_{n_fft}", torch.hann_window(n_fft), persistent=False)
+        for idx, (n_fft, n_mels) in enumerate(mel_scales):
+            self.register_buffer(
+                f"mel_fb_{idx}",
+                build_mel_filterbank(sample_rate, n_fft, n_mels, f_min=0.0, f_max=sample_rate / 2.0),
+                persistent=False,
+            )
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        with torch.amp.autocast(pred.device.type, enabled=False):
+            x = pred.float().squeeze(1)
+            y = target.float().squeeze(1)
+            b = x.size(0)
+            xy = torch.cat([x, y], dim=0)
+            stft_total = x.new_tensor(0.0)
+            mel_total = x.new_tensor(0.0)
+            for n_fft in self.all_ffts:
+                window = getattr(self, f"window_{n_fft}")
+                hop = n_fft // 4
+                xy_stft = torch.stft(xy, n_fft, hop_length=hop, win_length=n_fft, window=window, return_complex=True)
+                xy_mag = torch.sqrt(xy_stft.real.pow(2) + xy_stft.imag.pow(2) + 1e-7)
+                x_mag, y_mag = xy_mag[:b], xy_mag[b:]
+                if n_fft in self.stft_fft_set:
+                    sc = (
+                        torch.norm(y_mag - x_mag, p="fro", dim=(-2, -1))
+                        / torch.norm(y_mag, p="fro", dim=(-2, -1)).clamp(min=1e-7)
+                    ).mean()
+                    mag_l1 = F.l1_loss(torch.log(x_mag + 1e-7), torch.log(y_mag + 1e-7))
+                    stft_total = stft_total + sc + mag_l1
+                if n_fft in self.mel_map:
+                    mel_fb = getattr(self, f"mel_fb_{self.mel_map[n_fft]}")
+                    xy_mel = torch.matmul(mel_fb, xy_mag)
+                    x_mel, y_mel = xy_mel[:b], xy_mel[b:]
+                    mel_total = mel_total + F.l1_loss(torch.log(x_mel + 1e-5), torch.log(y_mel + 1e-5))
+            return stft_total / len(self.stft_fft_sizes), mel_total / len(self.mel_scales)
+
+
 class DiscriminatorSTFT(nn.Module):
     """Single-scale complex STFT 2D convolutional discriminator (EnCodec / Mimi MS-STFTD)."""
 
@@ -106,6 +254,16 @@ class DiscriminatorSTFT(nn.Module):
         )
         self.convs = nn.ModuleList(convs)
 
+    def _forward_convs(self, z: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+        fmaps: List[torch.Tensor] = []
+        last_idx = len(self.convs) - 1
+        for idx, conv in enumerate(self.convs):
+            z = conv(z)
+            if idx < last_idx:
+                z = self.act(z)
+                fmaps.append(z)
+        return z, fmaps
+
     def forward(self, wav: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         with torch.amp.autocast(wav.device.type, enabled=False):
             x = wav.float().squeeze(1)
@@ -119,16 +277,13 @@ class DiscriminatorSTFT(nn.Module):
                 return_complex=True,
             )
             # Stack real and imaginary parts -> (B, 2, T, F)
-            z = torch.stack([spec.real, spec.imag], dim=1).transpose(-2, -1).contiguous()
+            z = torch.stack([spec.real, spec.imag], dim=1).transpose(-2, -1)
+            if z.is_cuda:
+                z = z.contiguous(memory_format=torch.channels_last)
+            else:
+                z = z.contiguous()
 
-        z = z.to(self.convs[0].weight.dtype)
-        fmaps: List[torch.Tensor] = []
-        for idx, conv in enumerate(self.convs):
-            z = conv(z)
-            if idx < len(self.convs) - 1:
-                z = self.act(z)
-                fmaps.append(z)
-        return z, fmaps
+        return self._forward_convs(z)
 
 
 class MultiScaleSTFTDiscriminator(nn.Module):
@@ -192,17 +347,15 @@ def feature_matching_loss(
     fmaps_fake: List[List[torch.Tensor]],
 ) -> torch.Tensor:
     device = fmaps_fake[0][0].device
-    with torch.amp.autocast(device.type, enabled=False):
-        total = torch.zeros((), device=device, dtype=torch.float32)
-        count = 0
-        for scale_real, scale_fake in zip(fmaps_real, fmaps_fake):
-            for fr, ff in zip(scale_real, scale_fake):
-                fr_f = fr.detach().float()
-                ff_f = ff.float()
-                denom = fr_f.abs().mean().clamp(min=1e-5)
-                total = total + F.l1_loss(ff_f, fr_f) / denom
-                count += 1
-        return total / max(1, count)
+    total = torch.zeros((), device=device, dtype=torch.float32)
+    count = 0
+    for scale_real, scale_fake in zip(fmaps_real, fmaps_fake):
+        for fr, ff in zip(scale_real, scale_fake):
+            fr_d = fr.detach()
+            denom = fr_d.abs().mean().float().clamp(min=1e-5)
+            total = total + F.l1_loss(ff, fr_d).float() / denom
+            count += 1
+    return total / max(1, count)
 
 
 class AudioWorldModelLoss(nn.Module):
@@ -210,6 +363,7 @@ class AudioWorldModelLoss(nn.Module):
         super().__init__()
         self.pred_weight = cfg.pred_weight
         self.sigreg_weight = cfg.sigreg_weight
+        self.recon_weight = cfg.recon_weight
         self.adv_weight = cfg.adv_weight
         self.feat_weight = cfg.feat_weight
         self.sigreg = SIGRegLoss(
@@ -222,6 +376,7 @@ class AudioWorldModelLoss(nn.Module):
             target_weight=cfg.kl_target_weight,
             warmup_steps=cfg.kl_warmup_steps,
         )
+        self.spec_recon = SpectrogramReconstructionLoss(sample_rate=cfg.sample_rate)
 
     def discriminator_loss(
         self,
@@ -233,31 +388,38 @@ class AudioWorldModelLoss(nn.Module):
     def forward(
         self,
         outputs: Dict[str, torch.Tensor],
+        wav_target: torch.Tensor,
         logits_fake: List[torch.Tensor],
         fmaps_real: List[List[torch.Tensor]],
         fmaps_fake: List[List[torch.Tensor]],
         step: int,
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         pred_loss = F.mse_loss(outputs["u_pred"].float(), outputs["u_next"].float())
         sigreg_loss = self.sigreg(outputs["u"])
         kl_loss = self.kl(outputs["mu"], outputs["logvar"])
         kl_weight = self.kl.get_weight(step)
+        stft_loss, mel_loss = self.spec_recon(outputs["wav_recon"], wav_target)
+        recon_loss = stft_loss + mel_loss
         adv_loss = generator_hinge_loss(logits_fake)
         feat_loss = feature_matching_loss(fmaps_real, fmaps_fake)
         total_loss = (
             self.pred_weight * pred_loss
             + self.sigreg_weight * sigreg_loss
             + kl_weight * kl_loss
+            + self.recon_weight * recon_loss
             + self.adv_weight * adv_loss
             + self.feat_weight * feat_loss
         )
         metrics = {
-            "total": float(total_loss.detach().item()),
-            "pred": float(pred_loss.detach().item()),
-            "sigreg": float(sigreg_loss.detach().item()),
-            "kl": float(kl_loss.detach().item()),
-            "kl_weight": float(kl_weight),
-            "adv": float(adv_loss.detach().item()),
-            "feat": float(feat_loss.detach().item()),
+            "total": total_loss.detach(),
+            "pred": pred_loss.detach(),
+            "sigreg": sigreg_loss.detach(),
+            "kl": kl_loss.detach(),
+            "kl_weight": total_loss.new_tensor(kl_weight),
+            "recon": recon_loss.detach(),
+            "stft": stft_loss.detach(),
+            "mel": mel_loss.detach(),
+            "adv": adv_loss.detach(),
+            "feat": feat_loss.detach(),
         }
         return total_loss, metrics
