@@ -19,8 +19,9 @@ def main() -> None:
     subset = os.environ.get("SUBSET", "train-clean-360")
     checkpoint_dir = os.environ.get("CHECKPOINT_DIR", str(project_dir / "checkpoints"))
     wandb_project = os.environ.get("WANDB_PROJECT", "audio-world-model-5hz")
-    batch_size = os.environ.get("BATCH_SIZE", "16")
-    grad_accum_steps = os.environ.get("GRAD_ACCUM_STEPS", "4")
+    batch_size = os.environ.get("BATCH_SIZE", "4")
+    grad_accum_steps = os.environ.get("GRAD_ACCUM_STEPS", "8")
+    crop_samples = os.environ.get("CROP_SAMPLES", "962560")
 
     num_gpus = int(os.environ.get("NUM_GPUS", torch.cuda.device_count()))
     if num_gpus < 1:
@@ -55,8 +56,10 @@ def main() -> None:
         "--subset", subset,
         "--checkpoint_dir", checkpoint_dir,
         "--max_checkpoints", "3",
+        "--crop_samples", crop_samples,
         "--batch_size", batch_size,
         "--grad_accum_steps", grad_accum_steps,
+        "--grad_checkpoint",
         "--kl_target_weight", "2e-3",
         "--num_workers", "8",
         "--epochs", "400",

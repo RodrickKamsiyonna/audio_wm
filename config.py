@@ -14,7 +14,7 @@ class TrainConfig:
     checkpoint_dir: str = "./checkpoints"
     max_checkpoints: int = 3
     sample_rate: int = 16000
-    crop_samples: int = 128000
+    crop_samples: int = 962560  # 60.16s (752 frames @ 12.5 Hz = 188 word steps @ 3.125 Hz)
     decode_frames: int = 6
     val_size: int = 16
     split_seed: int = 42
@@ -31,9 +31,9 @@ class TrainConfig:
     vae_n_layers: int = 8
     vae_n_heads: int = 8
     vae_mlp_ratio: float = 4.0
-    batch_size: int = 16
-    grad_accum_steps: int = 4
-    grad_checkpoint: bool = False
+    batch_size: int = 4
+    grad_accum_steps: int = 8
+    grad_checkpoint: bool = True
     num_workers: int = 4
     epochs: int = 400
     max_steps: int = 0
@@ -63,6 +63,7 @@ class TrainConfig:
     save_every: int = 6000
     log_every: int = 10
     plan_num_samples: int = 10
+    plan_max_frames: int = 25
     plan_context_frames: int = 3
     plan_goal_frames: int = 2
     plan_steps: int = 150

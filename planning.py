@@ -79,16 +79,34 @@ def analyze_and_plot_latents(
     batch_ids = np.repeat(np.arange(b), t_sub)
     time_ids = np.tile(np.arange(t_sub), b)
 
-    pca_2d, var_ratio, eff_rank = _pca_2d_and_spectrum(z_flat)
+    # Cap points for fast t-SNE / K-Means on long 60s batches while preserving all clips & Clip 0 trajectory
+    max_pts = 2000
+    if n_pts > max_pts:
+        per_clip = max(20, max_pts // max(1, b))
+        stride = max(1, t_sub // per_clip)
+        keep_t = np.arange(0, t_sub, stride)[:per_clip]
+        z_seq_sub = z_seq[:, keep_t, :]
+        t_plot = z_seq_sub.shape[1]
+        z_plot = z_seq_sub.reshape(-1, latent_dim)
+        batch_ids_plot = np.repeat(np.arange(b), t_plot)
+        time_ids_plot = np.tile(keep_t, b)
+    else:
+        z_plot = z_flat
+        t_plot = t_sub
+        batch_ids_plot = batch_ids
+        time_ids_plot = time_ids
+
+    pca_2d_full, var_ratio, eff_rank = _pca_2d_and_spectrum(z_flat)
     per_dim_std = z_flat.std(axis=0)
     active_dims = float((per_dim_std > 0.1).sum())
-    cross_batch_mix = _cross_batch_neighbor_mix(z_flat, batch_ids, k=min(10, max(1, n_pts - 2)))
+    cross_batch_mix = _cross_batch_neighbor_mix(z_plot, batch_ids_plot, k=min(10, max(1, z_plot.shape[0] - 2)))
 
     # 2D embedding (t-SNE when sklearn is available, else PCA)
     embed_name = "PCA"
-    embed_2d = pca_2d
-    if TSNE is not None and n_pts >= 30:
-        perp = min(30.0, max(5.0, (n_pts - 1) / 4.0))
+    pca_2d_plot, _, _ = _pca_2d_and_spectrum(z_plot)
+    embed_2d = pca_2d_plot
+    if TSNE is not None and z_plot.shape[0] >= 30:
+        perp = min(30.0, max(5.0, (z_plot.shape[0] - 1) / 4.0))
         try:
             tsne = TSNE(
                 n_components=2,
@@ -97,21 +115,21 @@ def analyze_and_plot_latents(
                 learning_rate="auto",
                 random_state=42,
             )
-            embed_2d = tsne.fit_transform(z_flat)
+            embed_2d = tsne.fit_transform(z_plot)
             embed_name = "t-SNE"
         except Exception:
-            embed_2d = pca_2d
+            embed_2d = pca_2d_plot
             embed_name = "PCA"
 
     # Unsupervised K-Means clustering (K ~ 40 English phonemes)
-    k_clusters = min(40, max(2, n_pts // 10))
-    cluster_labels = np.zeros(n_pts, dtype=np.int64)
+    k_clusters = min(40, max(2, z_plot.shape[0] // 10))
+    cluster_labels = np.zeros(z_plot.shape[0], dtype=np.int64)
     sil_score = 0.0
-    if KMeans is not None and n_pts > k_clusters:
+    if KMeans is not None and z_plot.shape[0] > k_clusters:
         km = KMeans(n_clusters=k_clusters, n_init=10, random_state=42)
-        cluster_labels = km.fit_predict(z_flat)
+        cluster_labels = km.fit_predict(z_plot)
         if silhouette_score is not None and len(np.unique(cluster_labels)) > 1:
-            sil_score = float(silhouette_score(z_flat, cluster_labels))
+            sil_score = float(silhouette_score(z_plot, cluster_labels))
 
     metrics = {
         "latents/effective_rank": eff_rank,
@@ -136,7 +154,7 @@ def analyze_and_plot_latents(
         ax = axes[0, 0]
         sc1 = ax.scatter(
             embed_2d[:, 0], embed_2d[:, 1],
-            c=batch_ids, cmap="tab20", s=10, alpha=0.75, linewidths=0,
+            c=batch_ids_plot, cmap="tab20", s=10, alpha=0.75, linewidths=0,
         )
         ax.set_title(f"{embed_name} Colored by Clip / Speaker (Cross-Batch Mix={cross_batch_mix:.2f})")
         ax.set_xlabel(f"{embed_name} 1")
@@ -158,12 +176,12 @@ def analyze_and_plot_latents(
         ax = axes[1, 0]
         sc3 = ax.scatter(
             embed_2d[:, 0], embed_2d[:, 1],
-            c=time_ids, cmap="viridis", s=10, alpha=0.7, linewidths=0,
+            c=time_ids_plot, cmap="viridis", s=10, alpha=0.7, linewidths=0,
         )
-        clip0 = embed_2d[:t_sub]
+        clip0 = embed_2d[:t_plot]
         ax.plot(clip0[:, 0], clip0[:, 1], color="red", alpha=0.35, linewidth=0.9, label="Clip 0 trajectory")
         ax.scatter(clip0[0, 0], clip0[0, 1], color="lime", edgecolor="black", s=45, zorder=5, label="t=0")
-        ax.scatter(clip0[-1, 0], clip0[-1, 1], color="red", edgecolor="black", s=45, zorder=5, label=f"t={t_sub-1}")
+        ax.scatter(clip0[-1, 0], clip0[-1, 1], color="red", edgecolor="black", s=45, zorder=5, label=f"t={time_ids_plot[t_plot-1]}")
         ax.set_title(f"{embed_name} Colored by Sequence Position (0..{t_sub - 1})")
         ax.set_xlabel(f"{embed_name} 1")
         ax.set_ylabel(f"{embed_name} 2")
@@ -234,7 +252,14 @@ def run_planning_eval(
 
     with torch.no_grad():
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_bf16):
-            u_true = model.encoder(val_wavs)
+            u_true_full = model.encoder(val_wavs)
+            plan_max = getattr(cfg, "plan_max_frames", 0)
+            if plan_max > 0 and u_true_full.size(1) > plan_max:
+                u_true = u_true_full[:, :plan_max, :]
+                val_wavs_eval = val_wavs[:, :, : plan_max * model.decoder.frame_stride]
+            else:
+                u_true = u_true_full
+                val_wavs_eval = val_wavs
             wav_recon = model.decoder(u_true).clamp(-1.0, 1.0)
             k = cfg.plan_context_frames
             g = cfg.plan_goal_frames
@@ -298,7 +323,7 @@ def run_planning_eval(
 
     plot_path = (save_dir / f"latent_clusters_step_{step:07d}.png") if save_dir is not None else None
     latent_metrics, latent_fig = analyze_and_plot_latents(
-        u_true=u_true,
+        u_true=u_true_full,
         latent_dim=cfg.latent_dim,
         step=step,
         save_path=plot_path,
@@ -315,7 +340,7 @@ def run_planning_eval(
         log_payload = dict(metrics)
         if latent_fig is not None:
             log_payload["latents/clusters_32d"] = wandb.Image(latent_fig)
-        gt_np = val_wavs.detach().cpu().numpy()
+        gt_np = val_wavs_eval.detach().cpu().numpy()
         recon_np = wav_recon.detach().cpu().numpy()
         planned_np = wav_planned.detach().cpu().numpy()
         for i in range(gt_np.shape[0]):

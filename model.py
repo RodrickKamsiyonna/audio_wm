@@ -394,7 +394,10 @@ class AudioEncoder(nn.Module):
         x = wav[:, :, : t_word * self.frame_stride]
         x = self.init_conv(x)
         for res, down in zip(self.resblocks, self.downs):
-            x = down(res(x))
+            if self.grad_checkpoint and self.training:
+                x = grad_ckpt(lambda inp, r=res, d=down: d(r(inp)), x, use_reentrant=False)
+            else:
+                x = down(res(x))
         x = self.final_conv(x)
         x = x.transpose(1, 2)  # (B, T_word * frame_group, vae_d_model)
         for block in self.transformer:

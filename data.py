@@ -623,7 +623,8 @@ def load_chapter_segment_crop(
     else:
         # Extend within the chapter's clean speech span to avoid unnecessary zero-padding
         max_start = max(span_start_sec, span_end_sec - crop_sec)
-        seg_start = min(max(offset_sec, span_start_sec), max_start)
+        jitter = random.random() * duration_sec if is_train else 0.0
+        seg_start = min(max(offset_sec + jitter, span_start_sec), max_start)
         seg_dur = min(crop_sec, max(0.0, span_end_sec - seg_start))
 
     if sf is not None:
