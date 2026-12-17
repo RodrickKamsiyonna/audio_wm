@@ -65,7 +65,7 @@ def main() -> None:
         "--epochs", "400",
         "--lr", "2e-4",
         "--eval_every", "1000",
-        "--save_every", "10000",
+        "--save_every", "1000",
         "--log_every", "10",
         "--wandb_project", wandb_project,
         "--resume",
