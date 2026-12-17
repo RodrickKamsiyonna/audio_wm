@@ -258,6 +258,7 @@ def train(cfg: TrainConfig) -> None:
             f"World size: {world_size} | Device: {device} | AMP: {amp_dtype if use_amp else 'off'} | "
             f"Compile: {cfg.compile and device.type == 'cuda'} | GradCkpt: {cfg.grad_checkpoint} | "
             f"Batch: {cfg.batch_size} x {effective_accum} accum x {world_size} GPU = {eff_batch} | "
+            f"Steps/epoch: {steps_per_epoch:,} ({num_usable_batches:,} micro-batches) | "
             f"Decode frames: {cfg.decode_frames or 'full'} | "
             f"Model params: {total_params:,} | MS-STFTD params: {disc_params:,}"
         )
@@ -280,15 +281,16 @@ def train(cfg: TrainConfig) -> None:
         epoch_steps = 0
 
         pbar = tqdm(
-            train_loader,
-            total=num_usable_batches,
+            total=steps_per_epoch,
             desc=f"Epoch {epoch + 1}/{cfg.epochs}",
+            unit="step",
             disable=not is_main,
             dynamic_ncols=True,
         )
         micro_idx = 0
         accum_metrics: Dict[str, torch.Tensor] = {}
         accum_disc_loss = zero_scalar
+        last_postfix: Dict[str, object] = {}
         lr = cfg.lr
         disc_lr = cfg.disc_lr
         gan_active = False
@@ -296,7 +298,7 @@ def train(cfg: TrainConfig) -> None:
         do_disc_step = False
         inv_accum = 1.0 / float(effective_accum)
 
-        for batch_idx, wav in enumerate(pbar):
+        for batch_idx, wav in enumerate(train_loader):
             if batch_idx >= num_usable_batches:
                 break
             if cfg.max_steps > 0 and step >= cfg.max_steps:
@@ -426,44 +428,51 @@ def train(cfg: TrainConfig) -> None:
             for k in epoch_sums:
                 epoch_sums[k] = epoch_sums[k] + step_metrics[k]
 
-            if is_main and (step % cfg.log_every == 0 or step == 1):
-                m_val = {k: float(v.item()) for k, v in step_metrics.items()}
-                g_norm = float(grad_norm.item())
-                dg_norm = float(disc_grad_norm.item())
-                pbar.set_postfix(
-                    step=step,
-                    total=f"{m_val['total']:.3f}",
-                    pred=f"{m_val['pred']:.3f}",
-                    sigreg=f"{m_val['sigreg']:.3f}",
-                    kl=f"{m_val['kl']:.3f}",
-                    recon=f"{m_val['recon']:.3f}",
-                    adv=f"{m_val['adv']:.3f}",
-                    feat=f"{m_val['feat']:.3f}",
-                    disc=f"{m_val['disc']:.3f}",
-                )
-                if wandb_run is not None:
-                    wandb_run.log(
-                        {
-                            "train/total": m_val["total"],
-                            "train/pred": m_val["pred"],
-                            "train/sigreg": m_val["sigreg"],
-                            "train/kl": m_val["kl"],
-                            "train/kl_weight": m_val["kl_weight"],
-                            "train/gan_scale": m_val["gan_scale"],
-                            "train/recon": m_val["recon"],
-                            "train/stft": m_val["stft"],
-                            "train/mel": m_val["mel"],
-                            "train/adv": m_val["adv"],
-                            "train/feat": m_val["feat"],
-                            "train/disc": m_val["disc"],
-                            "train/lr": lr,
-                            "train/disc_lr": disc_lr,
-                            "train/grad_norm": g_norm,
-                            "train/disc_grad_norm": dg_norm,
-                            "train/epoch": epoch + epoch_steps / max(1, steps_per_epoch),
-                        },
-                        step=step,
-                    )
+            if is_main:
+                if step % cfg.log_every == 0 or step == 1:
+                    m_val = {k: float(v.item()) for k, v in step_metrics.items()}
+                    g_norm = float(grad_norm.item())
+                    dg_norm = float(disc_grad_norm.item())
+                    last_postfix = {
+                        "step": step,
+                        "total": f"{m_val['total']:.3f}",
+                        "pred": f"{m_val['pred']:.3f}",
+                        "sigreg": f"{m_val['sigreg']:.3f}",
+                        "kl": f"{m_val['kl']:.3f}",
+                        "recon": f"{m_val['recon']:.3f}",
+                        "adv": f"{m_val['adv']:.3f}",
+                        "feat": f"{m_val['feat']:.3f}",
+                        "disc": f"{m_val['disc']:.3f}",
+                    }
+                    pbar.set_postfix(last_postfix, refresh=False)
+                    pbar.update(1)
+                    if wandb_run is not None:
+                        wandb_run.log(
+                            {
+                                "train/total": m_val["total"],
+                                "train/pred": m_val["pred"],
+                                "train/sigreg": m_val["sigreg"],
+                                "train/kl": m_val["kl"],
+                                "train/kl_weight": m_val["kl_weight"],
+                                "train/gan_scale": m_val["gan_scale"],
+                                "train/recon": m_val["recon"],
+                                "train/stft": m_val["stft"],
+                                "train/mel": m_val["mel"],
+                                "train/adv": m_val["adv"],
+                                "train/feat": m_val["feat"],
+                                "train/disc": m_val["disc"],
+                                "train/lr": lr,
+                                "train/disc_lr": disc_lr,
+                                "train/grad_norm": g_norm,
+                                "train/disc_grad_norm": dg_norm,
+                                "train/epoch": epoch + epoch_steps / max(1, steps_per_epoch),
+                            },
+                            step=step,
+                        )
+                else:
+                    last_postfix["step"] = step
+                    pbar.set_postfix(last_postfix, refresh=False)
+                    pbar.update(1)
 
             if cfg.eval_every > 0 and step % cfg.eval_every == 0:
                 if is_main:
@@ -519,6 +528,7 @@ def train(cfg: TrainConfig) -> None:
                 if world_size > 1:
                     dist.barrier()
 
+        pbar.close()
         if is_main and epoch_steps > 0:
             avg = {k: float(v.item()) / epoch_steps for k, v in epoch_sums.items()}
             print(
