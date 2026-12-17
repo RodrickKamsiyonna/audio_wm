@@ -474,11 +474,15 @@ def train(cfg: TrainConfig) -> None:
                         step,
                         device,
                         wandb_run=wandb_run,
+                        save_dir=ckpt_dir,
                     )
                     tqdm.write(
                         f"[Step {step}] Plan goal_mse={plan_metrics['plan/goal_mse']:.4f} "
                         f"traj_mse={plan_metrics['plan/traj_mse']:.4f} "
-                        f"action_norm={plan_metrics['plan/action_norm']:.4f}"
+                        f"action_norm={plan_metrics['plan/action_norm']:.4f} | "
+                        f"Latents eff_rank={plan_metrics['latents/effective_rank']:.1f}/{cfg.latent_dim} "
+                        f"sil_k40={plan_metrics['latents/silhouette_k40']:.3f} "
+                        f"cross_clip_mix={plan_metrics['latents/cross_batch_mix']:.2f}"
                     )
                     if device.type == "cuda":
                         torch.cuda.empty_cache()

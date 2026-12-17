@@ -1,4 +1,5 @@
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -8,6 +9,187 @@ try:
     import wandb
 except ImportError:
     wandb = None
+
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except ImportError:
+    plt = None
+
+try:
+    from sklearn.cluster import KMeans
+    from sklearn.manifold import TSNE
+    from sklearn.metrics import silhouette_score
+except ImportError:
+    KMeans = None
+    TSNE = None
+    silhouette_score = None
+
+
+def _pca_2d_and_spectrum(z: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Compute 2D PCA projection, explained variance ratios, and spectral effective rank."""
+    z_centered = z - z.mean(axis=0, keepdims=True)
+    _, s, vt = np.linalg.svd(z_centered, full_matrices=False)
+    eigvals = (s ** 2) / max(1, z.shape[0] - 1)
+    total_var = float(eigvals.sum()) + 1e-12
+    var_ratio = eigvals / total_var
+    p = np.clip(var_ratio, 1e-12, 1.0)
+    eff_rank = float(np.exp(-np.sum(p * np.log(p))))
+    proj_2d = z_centered @ vt[:2].T
+    return proj_2d, var_ratio, eff_rank
+
+
+def _cross_batch_neighbor_mix(z: np.ndarray, batch_ids: np.ndarray, k: int = 10) -> float:
+    """Fraction of each point's k nearest neighbors in 32D coming from different clips in the batch."""
+    n = z.shape[0]
+    if n <= k + 1 or len(np.unique(batch_ids)) <= 1:
+        return 0.0
+    # Subsample if huge to keep O(N^2) fast
+    if n > 2000:
+        rng = np.random.default_rng(42)
+        sel = rng.choice(n, size=2000, replace=False)
+        z = z[sel]
+        batch_ids = batch_ids[sel]
+        n = z.shape[0]
+    sq_norms = np.sum(z ** 2, axis=1, keepdims=True)
+    dists = sq_norms + sq_norms.T - 2.0 * (z @ z.T)
+    np.fill_diagonal(dists, np.inf)
+    nn_idx = np.argpartition(dists, kth=k, axis=1)[:, :k]
+    diff_clip = batch_ids[nn_idx] != batch_ids[:, None]
+    return float(diff_clip.mean())
+
+
+def analyze_and_plot_latents(
+    u_true: torch.Tensor,
+    latent_dim: int,
+    step: int,
+    save_path: Optional[Path] = None,
+) -> Tuple[Dict[str, float], Optional[object]]:
+    """Analyze & plot the 32-dim 12.5 Hz phoneme latents across batch and sequence length."""
+    # Unpack word-grouped (B, T_word, frame_group * latent_dim) -> (B, T_sub, latent_dim)
+    u_np = u_true.detach().float().cpu().numpy()
+    b, t_word, d_word = u_np.shape
+    frame_group = max(1, d_word // latent_dim)
+    z_seq = u_np.reshape(b, t_word * frame_group, latent_dim)  # (B, T_12_5, 32)
+    t_sub = z_seq.shape[1]
+    z_flat = z_seq.reshape(-1, latent_dim)  # (B * T_12_5, 32)
+    n_pts = z_flat.shape[0]
+
+    batch_ids = np.repeat(np.arange(b), t_sub)
+    time_ids = np.tile(np.arange(t_sub), b)
+
+    pca_2d, var_ratio, eff_rank = _pca_2d_and_spectrum(z_flat)
+    per_dim_std = z_flat.std(axis=0)
+    active_dims = float((per_dim_std > 0.1).sum())
+    cross_batch_mix = _cross_batch_neighbor_mix(z_flat, batch_ids, k=min(10, max(1, n_pts - 2)))
+
+    # 2D embedding (t-SNE when sklearn is available, else PCA)
+    embed_name = "PCA"
+    embed_2d = pca_2d
+    if TSNE is not None and n_pts >= 30:
+        perp = min(30.0, max(5.0, (n_pts - 1) / 4.0))
+        try:
+            tsne = TSNE(
+                n_components=2,
+                perplexity=perp,
+                init="pca",
+                learning_rate="auto",
+                random_state=42,
+            )
+            embed_2d = tsne.fit_transform(z_flat)
+            embed_name = "t-SNE"
+        except Exception:
+            embed_2d = pca_2d
+            embed_name = "PCA"
+
+    # Unsupervised K-Means clustering (K ~ 40 English phonemes)
+    k_clusters = min(40, max(2, n_pts // 10))
+    cluster_labels = np.zeros(n_pts, dtype=np.int64)
+    sil_score = 0.0
+    if KMeans is not None and n_pts > k_clusters:
+        km = KMeans(n_clusters=k_clusters, n_init=10, random_state=42)
+        cluster_labels = km.fit_predict(z_flat)
+        if silhouette_score is not None and len(np.unique(cluster_labels)) > 1:
+            sil_score = float(silhouette_score(z_flat, cluster_labels))
+
+    metrics = {
+        "latents/effective_rank": eff_rank,
+        "latents/active_dims": active_dims,
+        "latents/pca_top2_var": float(var_ratio[:2].sum()),
+        "latents/silhouette_k40": sil_score,
+        "latents/cross_batch_mix": cross_batch_mix,
+    }
+
+    fig = None
+    if plt is not None:
+        fig, axes = plt.subplots(2, 2, figsize=(14, 11), dpi=130)
+        fig.suptitle(
+            f"Step {step:,} | {latent_dim}D 12.5Hz Latents (B={b}, T={t_sub}, N={n_pts}) | "
+            f"EffRank={eff_rank:.1f}/{latent_dim} | Sil(K={k_clusters})={sil_score:.3f} | "
+            f"CrossClipMix={cross_batch_mix:.2f}",
+            fontsize=12,
+            fontweight="bold",
+        )
+
+        # Panel 1: Across Batch (colored by clip index)
+        ax = axes[0, 0]
+        sc1 = ax.scatter(
+            embed_2d[:, 0], embed_2d[:, 1],
+            c=batch_ids, cmap="tab20", s=10, alpha=0.75, linewidths=0,
+        )
+        ax.set_title(f"{embed_name} Colored by Clip / Speaker (Cross-Batch Mix={cross_batch_mix:.2f})")
+        ax.set_xlabel(f"{embed_name} 1")
+        ax.set_ylabel(f"{embed_name} 2")
+        fig.colorbar(sc1, ax=ax, label="Batch Clip Index")
+
+        # Panel 2: Unsupervised K-Means Clusters (K=40)
+        ax = axes[0, 1]
+        sc2 = ax.scatter(
+            embed_2d[:, 0], embed_2d[:, 1],
+            c=cluster_labels, cmap="gist_ncar", s=10, alpha=0.75, linewidths=0,
+        )
+        ax.set_title(f"{embed_name} K-Means Clusters (K={k_clusters}, Silhouette={sil_score:.3f})")
+        ax.set_xlabel(f"{embed_name} 1")
+        ax.set_ylabel(f"{embed_name} 2")
+        fig.colorbar(sc2, ax=ax, label="Cluster ID")
+
+        # Panel 3: Across Sequence Length (colored by time step + Clip 0 trajectory)
+        ax = axes[1, 0]
+        sc3 = ax.scatter(
+            embed_2d[:, 0], embed_2d[:, 1],
+            c=time_ids, cmap="viridis", s=10, alpha=0.7, linewidths=0,
+        )
+        clip0 = embed_2d[:t_sub]
+        ax.plot(clip0[:, 0], clip0[:, 1], color="red", alpha=0.35, linewidth=0.9, label="Clip 0 trajectory")
+        ax.scatter(clip0[0, 0], clip0[0, 1], color="lime", edgecolor="black", s=45, zorder=5, label="t=0")
+        ax.scatter(clip0[-1, 0], clip0[-1, 1], color="red", edgecolor="black", s=45, zorder=5, label=f"t={t_sub-1}")
+        ax.set_title(f"{embed_name} Colored by Sequence Position (0..{t_sub - 1})")
+        ax.set_xlabel(f"{embed_name} 1")
+        ax.set_ylabel(f"{embed_name} 2")
+        ax.legend(loc="best", fontsize=8)
+        fig.colorbar(sc3, ax=ax, label="12.5 Hz Frame Index")
+
+        # Panel 4: PCA Variance Spectrum & Per-Dim Std
+        ax = axes[1, 1]
+        dims = np.arange(1, len(var_ratio) + 1)
+        cum_var = np.cumsum(var_ratio)
+        ax.bar(dims, var_ratio, alpha=0.65, color="steelblue", label="PC Var Ratio")
+        ax.plot(dims, cum_var, color="darkorange", marker="o", markersize=3, label="Cumulative Var")
+        ax.set_ylim(0.0, 1.05)
+        ax.set_xlim(0.5, len(var_ratio) + 0.5)
+        ax.set_title(f"PCA Spectrum (EffRank={eff_rank:.1f}/{latent_dim}, ActiveDims={int(active_dims)})")
+        ax.set_xlabel("Principal Component")
+        ax.set_ylabel("Explained Variance Ratio")
+        ax.grid(True, alpha=0.25)
+        ax.legend(loc="center right", fontsize=8)
+
+        fig.tight_layout(rect=[0, 0, 1, 0.96])
+        if save_path is not None:
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(save_path, dpi=130)
+
+    return metrics, fig
 
 
 def rollout_predictor(
@@ -38,6 +220,7 @@ def run_planning_eval(
     step: int,
     device: torch.device,
     wandb_run: Optional[object] = None,
+    save_dir: Optional[Path] = None,
 ) -> Dict[str, float]:
     was_training = model.training
     prev_requires_grad = [p.requires_grad for p in model.parameters()]
@@ -113,14 +296,25 @@ def run_planning_eval(
         final_traj_mse = float(F.mse_loss(u_planned[:, k:, :].float(), u_true[:, k:, :].float()).item())
         mean_action_norm = float(a_plan.detach().norm(dim=-1).mean().item())
 
+    plot_path = (save_dir / f"latent_clusters_step_{step:07d}.png") if save_dir is not None else None
+    latent_metrics, latent_fig = analyze_and_plot_latents(
+        u_true=u_true,
+        latent_dim=cfg.latent_dim,
+        step=step,
+        save_path=plot_path,
+    )
+
     metrics = {
         "plan/goal_mse": final_goal_mse,
         "plan/traj_mse": final_traj_mse,
         "plan/action_norm": mean_action_norm,
+        **latent_metrics,
     }
 
     if wandb_run is not None and wandb is not None:
         log_payload = dict(metrics)
+        if latent_fig is not None:
+            log_payload["latents/clusters_32d"] = wandb.Image(latent_fig)
         gt_np = val_wavs.detach().cpu().numpy()
         recon_np = wav_recon.detach().cpu().numpy()
         planned_np = wav_planned.detach().cpu().numpy()
@@ -138,6 +332,9 @@ def run_planning_eval(
                 sample_rate=cfg.sample_rate,
             )
         wandb_run.log(log_payload, step=step)
+
+    if latent_fig is not None and plt is not None:
+        plt.close(latent_fig)
 
     for p, req in zip(model.parameters(), prev_requires_grad):
         p.requires_grad_(req)
