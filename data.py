@@ -1,13 +1,18 @@
-import concurrent.futures
+from collections import Counter
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import random
 import shutil
+import struct
 import subprocess
 import tarfile
+import threading
+import time
 from typing import Dict, List, Optional, Tuple
+import urllib.error
 import urllib.request
 
 import torch
@@ -44,6 +49,8 @@ class ProgressStream:
 def _ensure_cli_tools(tools: Tuple[str, ...]) -> None:
     missing = [t for t in tools if shutil.which(t) is None]
     if not missing or shutil.which("apt-get") is None:
+        return
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
         return
     pkg_map = {"aria2c": "aria2", "pigz": "pigz", "ffmpeg": "ffmpeg", "curl": "curl"}
     pkgs = sorted({pkg_map[t] for t in missing if t in pkg_map})
@@ -153,25 +160,80 @@ def _index_hifitts2_chapters(chapters_json: Path) -> List[Tuple[int, float]]:
     return index
 
 
+def _get_flac_duration(
+    flac_path: Path,
+    expected_sr: Optional[int] = None,
+) -> Optional[float]:
+    """Return exact FLAC duration in seconds (and verify sample rate) without hardcoding fallbacks."""
+    if sf is not None:
+        try:
+            info = sf.info(str(flac_path))
+            if info.frames > 0 and info.samplerate > 0:
+                if expected_sr is not None and info.samplerate != expected_sr:
+                    return None
+                return float(info.frames) / float(info.samplerate)
+        except Exception:
+            pass
+
+    # Pure-stdlib RFC 9639 FLAC STREAMINFO header parse (fast fallback when soundfile isn't installed)
+    try:
+        with open(flac_path, "rb") as f:
+            header = f.read(26)
+        if len(header) == 26 and header[:4] == b"fLaC" and (header[4] & 0x7F) == 0:
+            packed = struct.unpack(">Q", header[18:26])[0]
+            sr = (packed >> 44) & 0xFFFFF
+            total_samples = packed & 0xFFFFFFFFF
+            if sr > 0 and total_samples > 0:
+                if expected_sr is not None and sr != expected_sr:
+                    return None
+                return float(total_samples) / float(sr)
+    except Exception:
+        pass
+
+    if shutil.which("ffprobe") is not None:
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v", "error",
+                    "-select_streams", "a:0",
+                    "-show_entries", "stream=sample_rate,duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    str(flac_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                sr = int(float(lines[0]))
+                dur = float(lines[1])
+                if sr > 0 and dur > 0.0:
+                    if expected_sr is not None and sr != expected_sr:
+                        return None
+                    return dur
+        except Exception:
+            pass
+
+    return None
+
+
 def _transcode_chapter_mp3(
     mp3_path: Path,
     flac_path: Path,
     sample_rate: int,
-) -> Optional[float]:
+) -> Tuple[Optional[float], Optional[str]]:
     """Transcode a chapter MP3 to mono FLAC at target sample_rate (fast compression level 0)."""
     if flac_path.exists() and flac_path.stat().st_size > 1024:
-        try:
-            if sf is not None:
-                info = sf.info(str(flac_path))
-                if info.frames > 0 and info.samplerate == sample_rate:
-                    return float(info.frames) / float(info.samplerate)
-            else:
-                return 1.0
-        except Exception:
-            flac_path.unlink(missing_ok=True)
+        dur = _get_flac_duration(flac_path, expected_sr=sample_rate)
+        if dur is not None:
+            return dur, None
+        flac_path.unlink(missing_ok=True)
 
     if not mp3_path.exists() or mp3_path.stat().st_size < 1024:
-        return None
+        return None, "missing_mp3"
 
     flac_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_flac = flac_path.with_suffix(".tmp.flac")
@@ -197,83 +259,117 @@ def _transcode_chapter_mp3(
             stderr=subprocess.DEVNULL,
         )
         os.replace(tmp_flac, flac_path)
-        if sf is not None:
-            info = sf.info(str(flac_path))
-            if info.frames <= 0:
-                flac_path.unlink(missing_ok=True)
-                return None
-            return float(info.frames) / float(info.samplerate)
-        return 1.0
+        dur = _get_flac_duration(flac_path, expected_sr=sample_rate)
+        if dur is None or dur <= 0.0:
+            flac_path.unlink(missing_ok=True)
+            return None, "probe_failed"
+        return dur, None
     except Exception:
         tmp_flac.unlink(missing_ok=True)
         flac_path.unlink(missing_ok=True)
-        return None
+        return None, "ffmpeg_err"
     finally:
         mp3_path.unlink(missing_ok=True)
 
 
-def _download_batch_aria2(url_to_mp3: List[Tuple[str, Path]], max_concurrent: int) -> None:
-    if not url_to_mp3:
-        return
-    tmp_dir = url_to_mp3[0][1].parent
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    input_list = tmp_dir / "_aria2_batch.txt"
-    with open(input_list, "w", encoding="utf-8") as f:
-        for url, out_path in url_to_mp3:
-            f.write(f"{url}\n  dir={out_path.parent}\n  out={out_path.name}\n")
+def _download_one_chapter(
+    url: str,
+    out_path: Path,
+    use_curl: bool,
+    stop_event: threading.Event,
+) -> Tuple[bool, int, str]:
+    """Download a single chapter MP3 with fast stall detection and HTTP status reporting."""
+    if stop_event.is_set():
+        return False, 0, "stopped"
 
-    if shutil.which("aria2c") is not None:
-        # Non-zero exit is expected if individual Archive.org URLs 404; valid files are still saved.
-        subprocess.run(
-            [
-                "aria2c",
-                "-i", str(input_list),
-                "-j", str(max(1, max_concurrent)),
-                "-x", "4",
-                "-s", "4",
-                "-k", "1M",
-                "--file-allocation=none",
-                "--continue=true",
-                "--auto-file-renaming=false",
-                "--allow-overwrite=true",
-                "--max-tries=3",
-                "--retry-wait=2",
-                "--connect-timeout=15",
-                "--timeout=60",
-                "--console-log-level=error",
-                "--summary-interval=15",
-            ],
-            check=False,
-        )
-    else:
-        def _fetch_one(pair: Tuple[str, Path]) -> None:
-            url, out_path = pair
-            try:
-                if shutil.which("curl") is not None:
-                    subprocess.run(
-                        [
-                            "curl", "-sSL", "--fail",
-                            "--connect-timeout", "15",
-                            "--max-time", "90",
-                            "--retry", "2",
-                            "-o", str(out_path),
-                            url,
-                        ],
-                        check=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                else:
-                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req, timeout=30) as resp, open(out_path, "wb") as fp:
-                        shutil.copyfileobj(resp, fp, length=256 * 1024)
-            except Exception:
-                out_path.unlink(missing_ok=True)
+    part_path = out_path.with_suffix(out_path.suffix + ".part")
+    part_path.unlink(missing_ok=True)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_concurrent)) as ex:
-            list(ex.map(_fetch_one, url_to_mp3))
+    if use_curl:
+        proc: Optional[subprocess.Popen] = None
+        try:
+            proc = subprocess.Popen(
+                [
+                    "curl",
+                    "-sSL",
+                    "--connect-timeout", "15",
+                    "--speed-limit", "16384",
+                    "--speed-time", "20",
+                    "--max-time", "180",
+                    "--retry", "1",
+                    "--retry-delay", "2",
+                    "-A", "HiFiTTS2-Downloader/1.0",
+                    "-o", str(part_path),
+                    "-w", "%{http_code} %{size_download}",
+                    url,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            stdout = ""
+            while True:
+                if stop_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    part_path.unlink(missing_ok=True)
+                    return False, 0, "stopped"
+                try:
+                    stdout, _ = proc.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
 
-    input_list.unlink(missing_ok=True)
+            parts = stdout.strip().split()
+            code = parts[0] if parts else "000"
+            size_dl = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            if proc.returncode == 0 and code == "200" and part_path.exists() and part_path.stat().st_size >= 1024:
+                if size_dl <= 0:
+                    size_dl = part_path.stat().st_size
+                os.replace(part_path, out_path)
+                return True, size_dl, "ok"
+
+            part_path.unlink(missing_ok=True)
+            if proc.returncode == 28:
+                return False, 0, "timeout"
+            if code.isdigit() and code != "000":
+                return False, 0, f"http_{code}"
+            return False, 0, f"curl_{proc.returncode}"
+        except Exception:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            part_path.unlink(missing_ok=True)
+            return False, 0, "curl_exc"
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "HiFiTTS2-Downloader/1.0"})
+        size_dl = 0
+        with urllib.request.urlopen(req, timeout=30) as resp, open(part_path, "wb") as fp:
+            while not stop_event.is_set():
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                fp.write(chunk)
+                size_dl += len(chunk)
+        if stop_event.is_set() or size_dl < 1024:
+            part_path.unlink(missing_ok=True)
+            return False, 0, "stopped" if stop_event.is_set() else "empty"
+        os.replace(part_path, out_path)
+        return True, size_dl, "ok"
+    except urllib.error.HTTPError as exc:
+        part_path.unlink(missing_ok=True)
+        return False, 0, f"http_{exc.code}"
+    except TimeoutError:
+        part_path.unlink(missing_ok=True)
+        return False, 0, "timeout"
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        return False, 0, "urllib_err"
 
 
 def fast_download_hifitts2(
@@ -287,12 +383,14 @@ def fast_download_hifitts2(
 ) -> Path:
     """Fast resumable downloader for an N-hour subset of nvidia/hifitts-2.
 
-    1. Downloads chapters_{subset}.json from Hugging Face with aria2c (16 connections).
+    1. Downloads chapters_{subset}.json from Hugging Face (aria2c if available, else curl).
     2. Stream-indexes chapters (low RAM) and shuffles across all ~5k LibriVox speakers.
-    3. Downloads chapters in batches via aria2c (high concurrency), transcodes on-the-fly
-       with multi-worker ffmpeg to mono FLAC at `sample_rate` (level 0 for speed), deletes
-       temp MP3s immediately, and writes a seekable utterance manifest up to `target_hours`.
+    3. Runs a pipelined producer-consumer pool: parallel single-stream chapter downloads
+       (avoiding batch barriers and Archive.org multi-connection throttling) immediately feed
+       parallel ffmpeg workers producing mono FLAC at `sample_rate` (level 0), deleting temp
+       MP3s immediately and flushing the seekable utterance manifest up to `target_hours`.
     """
+    del batch_chapters  # kept for backwards-compatible signature; pipeline is now fully streaming
     root = Path(data_root)
     root.mkdir(parents=True, exist_ok=True)
     manifest_path = root / f"manifest_{subset}_{int(round(target_hours))}h_{sample_rate}hz.jsonl"
@@ -306,6 +404,13 @@ def fast_download_hifitts2(
             flush=True,
         )
         return manifest_path
+
+    if sf is None:
+        print(
+            "[HiFiTTS-2] Warning: 'soundfile' is not installed; using FLAC header probing. "
+            "Run 'pip install -r requirements.txt' for fast O(1) audio seeking during training.",
+            flush=True,
+        )
 
     _ensure_cli_tools(("aria2c", "ffmpeg", "curl"))
     if shutil.which("ffmpeg") is None:
@@ -328,9 +433,128 @@ def fast_download_hifitts2(
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     done_chapters = {e["chapter_rel"] for e in existing_entries}
-    ffmpeg_workers = max(1, min(os.cpu_count() or 8, download_workers))
-    cursor = 0
+    dl_workers_n = max(1, download_workers)
+    ffmpeg_workers_n = max(1, min(os.cpu_count() or 8, dl_workers_n))
+    use_curl = shutil.which("curl") is not None
+    dl_backend = "curl" if use_curl else "urllib"
+    print(
+        f"[HiFiTTS-2] Pipeline: {dl_workers_n} {dl_backend} downloaders -> "
+        f"{ffmpeg_workers_n} ffmpeg workers (target {target_hours:.1f}h, "
+        f"resume {collected_sec / 3600.0:.2f}h, {len(chapter_index):,} chapters indexed)",
+        flush=True,
+    )
 
+    dl_queue: queue.Queue = queue.Queue(maxsize=max(dl_workers_n * 2, 16))
+    tc_queue: queue.Queue = queue.Queue(maxsize=max(ffmpeg_workers_n * 3, 16))
+    res_queue: queue.Queue = queue.Queue()
+
+    stop_event = threading.Event()
+    feeder_done = threading.Event()
+    dl_done = threading.Event()
+    tc_done = threading.Event()
+
+    stats_lock = threading.Lock()
+    stats = {"dl_ok": 0, "dl_fail": 0, "dl_bytes": 0, "ch_ok": 0, "ch_fail": 0, "reused": 0}
+    fail_reasons: Counter = Counter()
+    remaining_dl = [dl_workers_n]
+    remaining_tc = [ffmpeg_workers_n]
+    t_start = time.monotonic()
+
+    def _put_with_stop(q: queue.Queue, item) -> bool:
+        while not stop_event.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _feeder(ch_f) -> None:
+        seen_rels = set(done_chapters)
+        try:
+            for idx, (byte_off, _est_dur) in enumerate(chapter_index):
+                if stop_event.is_set():
+                    break
+                ch_f.seek(byte_off)
+                rec = json.loads(ch_f.readline())
+                rel = rec.get("chapter_filepath", "")
+                if not rel or rel in seen_rels:
+                    continue
+                seen_rels.add(rel)
+                flac_path = audio_dir / rel
+                mp3_path = tmp_dir / f"ch_{idx}.mp3"
+                job = (rec, mp3_path, flac_path)
+                if flac_path.exists() and flac_path.stat().st_size > 1024:
+                    with stats_lock:
+                        stats["reused"] += 1
+                    if not _put_with_stop(tc_queue, job):
+                        break
+                else:
+                    if not _put_with_stop(dl_queue, job):
+                        break
+        finally:
+            feeder_done.set()
+
+    def _dl_worker() -> None:
+        try:
+            while not stop_event.is_set():
+                try:
+                    rec, mp3_path, flac_path = dl_queue.get(timeout=0.2)
+                except queue.Empty:
+                    if feeder_done.is_set():
+                        break
+                    continue
+                url = _normalize_archive_url(rec["url"])
+                ok, nbytes, status = _download_one_chapter(url, mp3_path, use_curl, stop_event)
+                with stats_lock:
+                    if ok:
+                        stats["dl_ok"] += 1
+                        stats["dl_bytes"] += nbytes
+                    elif status != "stopped":
+                        stats["dl_fail"] += 1
+                        fail_reasons[status] += 1
+                if ok:
+                    if not _put_with_stop(tc_queue, (rec, mp3_path, flac_path)):
+                        mp3_path.unlink(missing_ok=True)
+        finally:
+            with stats_lock:
+                remaining_dl[0] -= 1
+                if remaining_dl[0] == 0:
+                    dl_done.set()
+
+    def _tc_worker() -> None:
+        try:
+            while not stop_event.is_set():
+                try:
+                    rec, mp3_path, flac_path = tc_queue.get(timeout=0.2)
+                except queue.Empty:
+                    if dl_done.is_set() and feeder_done.is_set():
+                        break
+                    continue
+                actual_dur, err = _transcode_chapter_mp3(mp3_path, flac_path, sample_rate)
+                res_queue.put((rec, flac_path, actual_dur, err))
+        finally:
+            with stats_lock:
+                remaining_tc[0] -= 1
+                if remaining_tc[0] == 0:
+                    tc_done.set()
+
+    def _format_postfix() -> str:
+        elapsed = max(1e-3, time.monotonic() - t_start)
+        with stats_lock:
+            mbps = (stats["dl_bytes"] / (1024 * 1024)) / elapsed
+            ch_ok = stats["ch_ok"]
+            dl_fail = stats["dl_fail"]
+            ch_fail = stats["ch_fail"]
+            top_err = fail_reasons.most_common(2)
+        parts = [f"ch={ch_ok}", f"dl={mbps:.1f}MB/s", f"q={tc_queue.qsize()}"]
+        total_fail = dl_fail + ch_fail
+        if total_fail > 0:
+            err_str = ",".join(f"{k}:{v}" for k, v in top_err)
+            parts.append(f"fail={total_fail}({err_str})")
+        return " ".join(parts)
+
+    threads: List[threading.Thread] = []
     with open(chapters_json, "rb") as ch_f, open(manifest_path, "a", encoding="utf-8") as mf:
         pbar = tqdm(
             total=target_hours,
@@ -339,93 +563,93 @@ def fast_download_hifitts2(
             desc=f"HiFiTTS-2 ({subset} -> {sample_rate}Hz)",
             dynamic_ncols=True,
         )
-        while collected_sec < target_sec and cursor < len(chapter_index):
-            batch_recs: List[Dict] = []
-            batch_sec_est = 0.0
-            remaining_sec = target_sec - collected_sec
-            # Fetch a chunk of chapters (capped by batch_chapters and remaining needed + 25% margin)
-            while (
-                cursor < len(chapter_index)
-                and len(batch_recs) < batch_chapters
-                and batch_sec_est < max(remaining_sec * 1.25, 3600.0)
-            ):
-                byte_off, est_dur = chapter_index[cursor]
-                cursor += 1
-                ch_f.seek(byte_off)
-                rec = json.loads(ch_f.readline())
-                rel = rec.get("chapter_filepath", "")
-                if not rel or rel in done_chapters:
+        t_feeder = threading.Thread(target=_feeder, args=(ch_f,), daemon=True)
+        t_feeder.start()
+        threads.append(t_feeder)
+        for _ in range(dl_workers_n):
+            t = threading.Thread(target=_dl_worker, daemon=True)
+            t.start()
+            threads.append(t)
+        for _ in range(ffmpeg_workers_n):
+            t = threading.Thread(target=_tc_worker, daemon=True)
+            t.start()
+            threads.append(t)
+
+        last_refresh = 0.0
+        try:
+            while not (tc_done.is_set() and res_queue.empty()):
+                try:
+                    rec, flac_p, actual_dur, err = res_queue.get(timeout=0.5)
+                except queue.Empty:
+                    now = time.monotonic()
+                    if now - last_refresh >= 1.0:
+                        pbar.set_postfix_str(_format_postfix(), refresh=True)
+                        last_refresh = now
                     continue
-                batch_recs.append(rec)
-                batch_sec_est += est_dur
 
-            if not batch_recs:
-                break
+                if actual_dur is None:
+                    with stats_lock:
+                        stats["ch_fail"] += 1
+                        if err:
+                            fail_reasons[err] += 1
+                    continue
 
-            to_download: List[Tuple[str, Path]] = []
-            jobs: List[Tuple[Dict, Path, Path]] = []
-            for idx_in_batch, rec in enumerate(batch_recs):
                 rel = rec["chapter_filepath"]
-                flac_path = audio_dir / rel
-                mp3_path = tmp_dir / f"b{cursor}_{idx_in_batch}.mp3"
-                jobs.append((rec, mp3_path, flac_path))
-                if not (flac_path.exists() and flac_path.stat().st_size > 1024):
-                    to_download.append((_normalize_archive_url(rec["url"]), mp3_path))
-
-            _download_batch_aria2(to_download, max_concurrent=download_workers)
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=ffmpeg_workers) as pool:
-                fut_to_job = {
-                    pool.submit(_transcode_chapter_mp3, mp3_p, flac_p, sample_rate): (rec, flac_p)
-                    for rec, mp3_p, flac_p in jobs
-                }
-                for fut in concurrent.futures.as_completed(fut_to_job):
-                    rec, flac_p = fut_to_job[fut]
-                    actual_dur = fut.result()
-                    if actual_dur is None:
+                if rel in done_chapters:
+                    continue
+                utts = rec.get("utterances", [])
+                valid_utts = [
+                    (float(u["offset"]), float(u["duration"]))
+                    for u in utts
+                    if float(u["duration"]) > 0.5 and float(u["offset"]) < actual_dur - 0.5
+                ]
+                if not valid_utts:
+                    continue
+                span_start = min(o for o, _ in valid_utts)
+                span_end = min(actual_dur, max(o + d for o, d in valid_utts))
+                added_sec = 0.0
+                for off, dur in valid_utts:
+                    clamped_dur = min(dur, max(0.0, actual_dur - off))
+                    if clamped_dur <= 0.5:
                         continue
-                    rel = rec["chapter_filepath"]
-                    if rel in done_chapters:
-                        continue
-                    utts = rec.get("utterances", [])
-                    valid_utts = [
-                        (float(u["offset"]), float(u["duration"]))
-                        for u in utts
-                        if float(u["duration"]) > 0.5 and float(u["offset"]) < actual_dur - 0.5
-                    ]
-                    if not valid_utts:
-                        continue
-                    span_start = min(o for o, _ in valid_utts)
-                    span_end = min(actual_dur, max(o + d for o, d in valid_utts))
-                    added_sec = 0.0
-                    for off, dur in valid_utts:
-                        clamped_dur = min(dur, max(0.0, actual_dur - off))
-                        if clamped_dur <= 0.5:
-                            continue
-                        entry = {
-                            "chapter_rel": rel,
-                            "chapter_path": str(flac_p),
-                            "offset": off,
-                            "duration": clamped_dur,
-                            "span_start": span_start,
-                            "span_end": span_end,
-                        }
-                        mf.write(json.dumps(entry) + "\n")
-                        added_sec += clamped_dur
-                    mf.flush()
-                    done_chapters.add(rel)
-                    collected_sec += added_sec
-                    pbar.update(added_sec / 3600.0)
-                    if collected_sec >= target_sec:
-                        break
-        pbar.close()
+                    entry = {
+                        "chapter_rel": rel,
+                        "chapter_path": str(flac_p),
+                        "offset": off,
+                        "duration": clamped_dur,
+                        "span_start": span_start,
+                        "span_end": span_end,
+                    }
+                    mf.write(json.dumps(entry) + "\n")
+                    added_sec += clamped_dur
+                mf.flush()
+                done_chapters.add(rel)
+                collected_sec += added_sec
+                with stats_lock:
+                    stats["ch_ok"] += 1
+                pbar.set_postfix_str(_format_postfix(), refresh=False)
+                pbar.update(added_sec / 3600.0)
+                last_refresh = time.monotonic()
+                if collected_sec >= target_sec:
+                    stop_event.set()
+                    break
+        finally:
+            stop_event.set()
+            for t in threads:
+                t.join(timeout=5.0)
+            pbar.set_postfix_str(_format_postfix(), refresh=True)
+            pbar.close()
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
-    print(
+    summary = (
         f"[HiFiTTS-2] Finished preparing {collected_sec / 3600.0:.2f}h "
-        f"({len(done_chapters):,} chapters) -> {manifest_path}",
-        flush=True,
+        f"({len(done_chapters):,} chapters, reused {stats['reused']:,}, "
+        f"failed {stats['dl_fail'] + stats['ch_fail']:,}"
     )
+    if fail_reasons:
+        summary += f" {dict(fail_reasons)}"
+    summary += f") -> {manifest_path}"
+    print(summary, flush=True)
     return manifest_path
 
 
