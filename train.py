@@ -1,3 +1,4 @@
+import contextlib
 import datetime
 import math
 import os
@@ -145,12 +146,20 @@ def train(cfg: TrainConfig) -> None:
 
     model = AudioWorldModel(
         latent_dim=cfg.latent_dim,
+        frame_group=cfg.frame_group,
         action_dim=cfg.action_dim,
+        sample_rate=cfg.sample_rate,
         d_model=cfg.d_model,
         n_layers=cfg.n_layers,
         n_heads=cfg.n_heads,
         mlp_ratio=cfg.mlp_ratio,
+        cond_dim=cfg.cond_dim,
         idm_hidden=cfg.idm_hidden,
+        vae_d_model=cfg.vae_d_model,
+        vae_n_layers=cfg.vae_n_layers,
+        vae_n_heads=cfg.vae_n_heads,
+        vae_mlp_ratio=cfg.vae_mlp_ratio,
+        grad_checkpoint=cfg.grad_checkpoint,
     ).to(device)
 
     discriminator = MultiScaleSTFTDiscriminator(
@@ -192,7 +201,10 @@ def train(cfg: TrainConfig) -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and not use_bf16))
     scaler_d = torch.amp.GradScaler("cuda", enabled=(use_amp and not use_bf16))
 
-    steps_per_epoch = len(train_loader)
+    grad_accum_steps = max(1, cfg.grad_accum_steps)
+    effective_accum = min(grad_accum_steps, max(1, len(train_loader)))
+    num_usable_batches = (len(train_loader) // effective_accum) * effective_accum
+    steps_per_epoch = max(1, num_usable_batches // effective_accum)
     total_steps = cfg.max_steps if cfg.max_steps > 0 else cfg.epochs * steps_per_epoch
 
     step = 0
@@ -241,9 +253,12 @@ def train(cfg: TrainConfig) -> None:
     if is_main:
         total_params = sum(p.numel() for p in raw_model.parameters())
         disc_params = sum(p.numel() for p in raw_disc.parameters())
+        eff_batch = cfg.batch_size * effective_accum * world_size
         print(
             f"World size: {world_size} | Device: {device} | AMP: {amp_dtype if use_amp else 'off'} | "
-            f"Compile: {cfg.compile and device.type == 'cuda'} | Decode frames: {cfg.decode_frames or 'full'} | "
+            f"Compile: {cfg.compile and device.type == 'cuda'} | GradCkpt: {cfg.grad_checkpoint} | "
+            f"Batch: {cfg.batch_size} x {effective_accum} accum x {world_size} GPU = {eff_batch} | "
+            f"Decode frames: {cfg.decode_frames or 'full'} | "
             f"Model params: {total_params:,} | MS-STFTD params: {disc_params:,}"
         )
 
@@ -262,114 +277,157 @@ def train(cfg: TrainConfig) -> None:
             k: torch.zeros((), device=device, dtype=torch.float32)
             for k in ("total", "pred", "sigreg", "kl", "recon", "stft", "mel", "adv", "feat", "disc")
         }
-        epoch_batches = 0
+        epoch_steps = 0
 
         pbar = tqdm(
             train_loader,
+            total=num_usable_batches,
             desc=f"Epoch {epoch + 1}/{cfg.epochs}",
             disable=not is_main,
             dynamic_ncols=True,
         )
-        for wav in pbar:
+        micro_idx = 0
+        accum_metrics: Dict[str, torch.Tensor] = {}
+        accum_disc_loss = zero_scalar
+        lr = cfg.lr
+        disc_lr = cfg.disc_lr
+        gan_active = False
+        gan_scale = 0.0
+        do_disc_step = False
+        inv_accum = 1.0 / float(effective_accum)
+
+        for batch_idx, wav in enumerate(pbar):
+            if batch_idx >= num_usable_batches:
+                break
             if cfg.max_steps > 0 and step >= cfg.max_steps:
                 stop_training = True
                 break
 
+            if micro_idx == 0:
+                lr = get_lr(step, total_steps, cfg)
+                disc_lr = cfg.disc_lr * (lr / max(cfg.lr, 1e-12))
+                for pg in optimizer.param_groups:
+                    pg["lr"] = lr
+                for pg in optimizer_d.param_groups:
+                    pg["lr"] = disc_lr
+
+                gan_active = step >= cfg.disc_start_step and (cfg.adv_weight > 0.0 or cfg.feat_weight > 0.0)
+                if gan_active:
+                    gan_scale = (
+                        1.0
+                        if cfg.disc_warmup_steps <= 0
+                        else min(1.0, float(step - cfg.disc_start_step + 1) / float(cfg.disc_warmup_steps))
+                    )
+                else:
+                    gan_scale = 0.0
+                do_disc_step = gan_active and ((step - cfg.disc_start_step) % max(1, cfg.disc_update_every) == 0)
+
+                optimizer.zero_grad(set_to_none=True)
+                if do_disc_step:
+                    optimizer_d.zero_grad(set_to_none=True)
+                accum_metrics = {
+                    k: torch.zeros((), device=device, dtype=torch.float32)
+                    for k in ("total", "pred", "sigreg", "kl", "kl_weight", "gan_scale", "recon", "stft", "mel", "adv", "feat")
+                }
+                accum_disc_loss = torch.zeros((), device=device, dtype=torch.float32)
+
+            is_last_micro = micro_idx == effective_accum - 1
+            sync_model = contextlib.nullcontext() if (world_size == 1 or is_last_micro) else model.no_sync()
+            sync_disc = contextlib.nullcontext() if (world_size == 1 or is_last_micro) else discriminator.no_sync()
+
             wav = wav.to(device, non_blocking=True)
-            lr = get_lr(step, total_steps, cfg)
-            disc_lr = cfg.disc_lr * (lr / max(cfg.lr, 1e-12))
-            for pg in optimizer.param_groups:
-                pg["lr"] = lr
-            for pg in optimizer_d.param_groups:
-                pg["lr"] = disc_lr
 
             # 1. Generator forward (encoder -> IDM -> predictor -> windowed decoder on [u_0, u_pred])
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                outputs = model(wav, decode_frames=cfg.decode_frames)
-                wav_fake = outputs["wav_recon"]
-                wav_target = outputs["wav_target"]
-
-            gan_active = step >= cfg.disc_start_step and (cfg.adv_weight > 0.0 or cfg.feat_weight > 0.0)
-            if gan_active:
-                gan_scale = (
-                    1.0
-                    if cfg.disc_warmup_steps <= 0
-                    else min(1.0, float(step - cfg.disc_start_step + 1) / float(cfg.disc_warmup_steps))
-                )
-            else:
-                gan_scale = 0.0
-
-            # 2. Discriminator (MS-STFTD) step (starts at disc_start_step, throttled by disc_update_every)
-            if gan_active and ((step - cfg.disc_start_step) % max(1, cfg.disc_update_every) == 0):
-                optimizer_d.zero_grad(set_to_none=True)
+            with sync_model:
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                    b = wav_target.size(0)
-                    wav_both = torch.cat([wav_target, wav_fake.detach()], dim=0)
-                    logits_both, _ = discriminator(wav_both)
-                    logits_real = [l[:b] for l in logits_both]
-                    logits_fake_d = [l[b:] for l in logits_both]
-                    disc_loss = criterion.discriminator_loss(logits_real, logits_fake_d)
+                    outputs = model(wav, decode_frames=cfg.decode_frames)
+                    wav_fake = outputs["wav_recon"]
+                    wav_target = outputs["wav_target"]
 
-                scaler_d.scale(disc_loss).backward()
+            # 2. Discriminator (MS-STFTD) micro-batch backward
+            if do_disc_step:
+                with sync_disc:
+                    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                        b = wav_target.size(0)
+                        wav_both = torch.cat([wav_target, wav_fake.detach()], dim=0)
+                        logits_both, _ = discriminator(wav_both)
+                        logits_real = [l[:b] for l in logits_both]
+                        logits_fake_d = [l[b:] for l in logits_both]
+                        disc_loss = criterion.discriminator_loss(logits_real, logits_fake_d)
+                    scaler_d.scale(disc_loss * inv_accum).backward()
+                accum_disc_loss = accum_disc_loss + disc_loss.detach() * inv_accum
+
+            # 3. Generator micro-batch backward (freeze discriminator params; bypass DDP reducer on frozen raw_disc)
+            if gan_active:
+                for p in raw_disc.parameters():
+                    p.requires_grad_(False)
+            with sync_model:
+                if gan_active:
+                    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                        with torch.no_grad():
+                            _, fmaps_real = raw_disc(wav_target)
+                        logits_fake_g, fmaps_fake = raw_disc(wav_fake)
+                        loss, metrics = criterion(
+                            outputs,
+                            wav_target,
+                            logits_fake_g,
+                            fmaps_real,
+                            fmaps_fake,
+                            step,
+                            gan_scale=gan_scale,
+                        )
+                else:
+                    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                        loss, metrics = criterion(
+                            outputs,
+                            wav_target,
+                            None,
+                            None,
+                            None,
+                            step,
+                            gan_scale=0.0,
+                        )
+                scaler.scale(loss * inv_accum).backward()
+            if gan_active:
+                for p in raw_disc.parameters():
+                    p.requires_grad_(True)
+
+            for k in accum_metrics:
+                accum_metrics[k] = accum_metrics[k] + metrics[k] * inv_accum
+
+            micro_idx += 1
+            if not is_last_micro:
+                continue
+
+            # 4. Optimizer steps after effective_accum micro-batches
+            if do_disc_step:
                 scaler_d.unscale_(optimizer_d)
                 disc_grad_norm = torch.nn.utils.clip_grad_norm_(discriminator.parameters(), cfg.grad_clip)
                 scaler_d.step(optimizer_d)
                 scaler_d.update()
-                last_disc_loss = disc_loss.detach()
+                last_disc_loss = accum_disc_loss.detach()
                 last_disc_grad_norm = disc_grad_norm.detach()
             elif not gan_active:
                 last_disc_loss = zero_scalar
                 last_disc_grad_norm = zero_scalar
 
-            # 3. Generator step (freeze discriminator params; bypass DDP reducer on frozen raw_disc)
-            optimizer.zero_grad(set_to_none=True)
-            if gan_active:
-                for p in raw_disc.parameters():
-                    p.requires_grad_(False)
-                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                    with torch.no_grad():
-                        _, fmaps_real = raw_disc(wav_target)
-                    logits_fake_g, fmaps_fake = raw_disc(wav_fake)
-                    loss, metrics = criterion(
-                        outputs,
-                        wav_target,
-                        logits_fake_g,
-                        fmaps_real,
-                        fmaps_fake,
-                        step,
-                        gan_scale=gan_scale,
-                    )
-            else:
-                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                    loss, metrics = criterion(
-                        outputs,
-                        wav_target,
-                        None,
-                        None,
-                        None,
-                        step,
-                        gan_scale=0.0,
-                    )
-
-            scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             scaler.step(optimizer)
             scaler.update()
-            if gan_active:
-                for p in raw_disc.parameters():
-                    p.requires_grad_(True)
 
-            metrics["disc"] = last_disc_loss
+            step_metrics = accum_metrics
+            step_metrics["disc"] = last_disc_loss
             disc_grad_norm = last_disc_grad_norm
+            micro_idx = 0
 
             step += 1
-            epoch_batches += 1
+            epoch_steps += 1
             for k in epoch_sums:
-                epoch_sums[k] = epoch_sums[k] + metrics[k]
+                epoch_sums[k] = epoch_sums[k] + step_metrics[k]
 
             if is_main and (step % cfg.log_every == 0 or step == 1):
-                m_val = {k: float(v.item()) for k, v in metrics.items()}
+                m_val = {k: float(v.item()) for k, v in step_metrics.items()}
                 g_norm = float(grad_norm.item())
                 dg_norm = float(disc_grad_norm.item())
                 pbar.set_postfix(
@@ -402,7 +460,7 @@ def train(cfg: TrainConfig) -> None:
                             "train/disc_lr": disc_lr,
                             "train/grad_norm": g_norm,
                             "train/disc_grad_norm": dg_norm,
-                            "train/epoch": epoch + epoch_batches / max(1, steps_per_epoch),
+                            "train/epoch": epoch + epoch_steps / max(1, steps_per_epoch),
                         },
                         step=step,
                     )
@@ -457,8 +515,8 @@ def train(cfg: TrainConfig) -> None:
                 if world_size > 1:
                     dist.barrier()
 
-        if is_main and epoch_batches > 0:
-            avg = {k: float(v.item()) / epoch_batches for k, v in epoch_sums.items()}
+        if is_main and epoch_steps > 0:
+            avg = {k: float(v.item()) / epoch_steps for k, v in epoch_sums.items()}
             print(
                 f"Epoch {epoch + 1}/{cfg.epochs} summary | "
                 f"total={avg['total']:.4f} pred={avg['pred']:.4f} "

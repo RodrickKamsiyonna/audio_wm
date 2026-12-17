@@ -4,24 +4,36 @@ from dataclasses import dataclass, fields
 
 @dataclass
 class TrainConfig:
-    data_root: str = "./librispeech"
+    dataset: str = "hifitts2"
+    data_root: str = "./hifitts2"
     subset: str = "train-clean-360"
+    hifitts2_subset: str = "22khz"
+    target_hours: float = 1500.0
+    download_workers: int = 32
     download: bool = False
     checkpoint_dir: str = "./checkpoints"
     max_checkpoints: int = 3
     sample_rate: int = 16000
     crop_samples: int = 128000
-    decode_frames: int = 10
+    decode_frames: int = 6
     val_size: int = 16
     split_seed: int = 42
-    latent_dim: int = 256
+    latent_dim: int = 32
+    frame_group: int = 4
     action_dim: int = 32
-    d_model: int = 384
-    n_layers: int = 6
-    n_heads: int = 8
+    d_model: int = 1024
+    n_layers: int = 9
+    n_heads: int = 16
     mlp_ratio: float = 4.0
-    idm_hidden: int = 512
+    cond_dim: int = 256
+    idm_hidden: int = 768
+    vae_d_model: int = 512
+    vae_n_layers: int = 8
+    vae_n_heads: int = 8
+    vae_mlp_ratio: float = 4.0
     batch_size: int = 16
+    grad_accum_steps: int = 4
+    grad_checkpoint: bool = False
     num_workers: int = 4
     epochs: int = 400
     max_steps: int = 0
@@ -51,7 +63,7 @@ class TrainConfig:
     save_every: int = 6000
     log_every: int = 10
     plan_num_samples: int = 10
-    plan_context_frames: int = 5
+    plan_context_frames: int = 3
     plan_goal_frames: int = 2
     plan_steps: int = 150
     plan_lr: float = 0.05

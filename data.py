@@ -1,3 +1,5 @@
+import concurrent.futures
+import json
 import math
 import os
 from pathlib import Path
@@ -5,7 +7,7 @@ import random
 import shutil
 import subprocess
 import tarfile
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import urllib.request
 
 import torch
@@ -24,6 +26,7 @@ except ImportError:
 
 OPENSLR_BASE_URL = "https://www.openslr.org/resources/12"
 ELDA_BASE_URL = "https://openslr.elda.org/resources/12"
+HIFITTS2_HF_BASE = "https://huggingface.co/datasets/nvidia/hifitts-2/resolve/main"
 
 
 class ProgressStream:
@@ -36,6 +39,394 @@ class ProgressStream:
         if chunk:
             self.pbar.update(len(chunk))
         return chunk
+
+
+def _ensure_cli_tools(tools: Tuple[str, ...]) -> None:
+    missing = [t for t in tools if shutil.which(t) is None]
+    if not missing or shutil.which("apt-get") is None:
+        return
+    pkg_map = {"aria2c": "aria2", "pigz": "pigz", "ffmpeg": "ffmpeg", "curl": "curl"}
+    pkgs = sorted({pkg_map[t] for t in missing if t in pkg_map})
+    if not pkgs:
+        return
+    try:
+        subprocess.run(
+            ["apt-get", "update", "-qq"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["apt-get", "install", "-y", "-qq", *pkgs],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def _download_file_fast(url: str, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0:
+        return
+    _ensure_cli_tools(("aria2c", "curl"))
+    if shutil.which("aria2c") is not None:
+        subprocess.run(
+            [
+                "aria2c",
+                "-x", "16",
+                "-s", "16",
+                "-k", "4M",
+                "--file-allocation=none",
+                "--continue=true",
+                "--max-tries=5",
+                "--retry-wait=3",
+                "--summary-interval=10",
+                "-d", str(dest.parent),
+                "-o", dest.name,
+                url,
+            ],
+            check=True,
+        )
+        return
+    if shutil.which("curl") is not None:
+        subprocess.run(
+            ["curl", "-L", "-C", "-", "--retry", "5", "--retry-delay", "3", "-o", str(dest), url],
+            check=True,
+        )
+        return
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req) as resp, open(dest, "wb") as out_f:
+        shutil.copyfileobj(resp, out_f, length=1024 * 1024)
+
+
+def _normalize_archive_url(url: str) -> str:
+    # Skip http -> https redirect chain on archive.org (saves 2 round-trips per chapter)
+    if url.startswith("http://www.archive.org/"):
+        return "https://archive.org/" + url[len("http://www.archive.org/"):]
+    if url.startswith("http://archive.org/"):
+        return "https://archive.org/" + url[len("http://archive.org/"):]
+    return url
+
+
+def _read_ready_manifest(manifest_path: Path) -> Tuple[List[Dict], float]:
+    entries: List[Dict] = []
+    total_sec = 0.0
+    if not manifest_path.exists():
+        return entries, total_sec
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            entries.append(item)
+            total_sec += float(item["duration"])
+    return entries, total_sec
+
+
+def _index_hifitts2_chapters(chapters_json: Path) -> List[Tuple[int, float]]:
+    """Stream-index chapters JSONL without loading all 1.96 GB into RAM.
+
+    Returns list of (byte_offset, valid_utterance_duration_sec).
+    """
+    index: List[Tuple[int, float]] = []
+    with open(chapters_json, "rb") as f:
+        while True:
+            pos = f.tell()
+            raw = f.readline()
+            if not raw:
+                break
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            utts = rec.get("utterances")
+            if not utts or not rec.get("url"):
+                continue
+            dur = sum(float(u.get("duration", 0.0)) for u in utts)
+            if dur > 0.0:
+                index.append((pos, dur))
+    return index
+
+
+def _transcode_chapter_mp3(
+    mp3_path: Path,
+    flac_path: Path,
+    sample_rate: int,
+) -> Optional[float]:
+    """Transcode a chapter MP3 to mono FLAC at target sample_rate (fast compression level 0)."""
+    if flac_path.exists() and flac_path.stat().st_size > 1024:
+        try:
+            if sf is not None:
+                info = sf.info(str(flac_path))
+                if info.frames > 0 and info.samplerate == sample_rate:
+                    return float(info.frames) / float(info.samplerate)
+            else:
+                return 1.0
+        except Exception:
+            flac_path.unlink(missing_ok=True)
+
+    if not mp3_path.exists() or mp3_path.stat().st_size < 1024:
+        return None
+
+    flac_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_flac = flac_path.with_suffix(".tmp.flac")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-threads", "1",
+                "-i", str(mp3_path),
+                "-vn",
+                "-ac", "1",
+                "-ar", str(sample_rate),
+                "-c:a", "flac",
+                "-compression_level", "0",
+                str(tmp_flac),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        os.replace(tmp_flac, flac_path)
+        if sf is not None:
+            info = sf.info(str(flac_path))
+            if info.frames <= 0:
+                flac_path.unlink(missing_ok=True)
+                return None
+            return float(info.frames) / float(info.samplerate)
+        return 1.0
+    except Exception:
+        tmp_flac.unlink(missing_ok=True)
+        flac_path.unlink(missing_ok=True)
+        return None
+    finally:
+        mp3_path.unlink(missing_ok=True)
+
+
+def _download_batch_aria2(url_to_mp3: List[Tuple[str, Path]], max_concurrent: int) -> None:
+    if not url_to_mp3:
+        return
+    tmp_dir = url_to_mp3[0][1].parent
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    input_list = tmp_dir / "_aria2_batch.txt"
+    with open(input_list, "w", encoding="utf-8") as f:
+        for url, out_path in url_to_mp3:
+            f.write(f"{url}\n  dir={out_path.parent}\n  out={out_path.name}\n")
+
+    if shutil.which("aria2c") is not None:
+        # Non-zero exit is expected if individual Archive.org URLs 404; valid files are still saved.
+        subprocess.run(
+            [
+                "aria2c",
+                "-i", str(input_list),
+                "-j", str(max(1, max_concurrent)),
+                "-x", "4",
+                "-s", "4",
+                "-k", "1M",
+                "--file-allocation=none",
+                "--continue=true",
+                "--auto-file-renaming=false",
+                "--allow-overwrite=true",
+                "--max-tries=3",
+                "--retry-wait=2",
+                "--connect-timeout=15",
+                "--timeout=60",
+                "--console-log-level=error",
+                "--summary-interval=15",
+            ],
+            check=False,
+        )
+    else:
+        def _fetch_one(pair: Tuple[str, Path]) -> None:
+            url, out_path = pair
+            try:
+                if shutil.which("curl") is not None:
+                    subprocess.run(
+                        [
+                            "curl", "-sSL", "--fail",
+                            "--connect-timeout", "15",
+                            "--max-time", "90",
+                            "--retry", "2",
+                            "-o", str(out_path),
+                            url,
+                        ],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=30) as resp, open(out_path, "wb") as fp:
+                        shutil.copyfileobj(resp, fp, length=256 * 1024)
+            except Exception:
+                out_path.unlink(missing_ok=True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_concurrent)) as ex:
+            list(ex.map(_fetch_one, url_to_mp3))
+
+    input_list.unlink(missing_ok=True)
+
+
+def fast_download_hifitts2(
+    data_root: str,
+    subset: str = "22khz",
+    target_hours: float = 1500.0,
+    sample_rate: int = 16000,
+    seed: int = 42,
+    download_workers: int = 32,
+    batch_chapters: int = 128,
+) -> Path:
+    """Fast resumable downloader for an N-hour subset of nvidia/hifitts-2.
+
+    1. Downloads chapters_{subset}.json from Hugging Face with aria2c (16 connections).
+    2. Stream-indexes chapters (low RAM) and shuffles across all ~5k LibriVox speakers.
+    3. Downloads chapters in batches via aria2c (high concurrency), transcodes on-the-fly
+       with multi-worker ffmpeg to mono FLAC at `sample_rate` (level 0 for speed), deletes
+       temp MP3s immediately, and writes a seekable utterance manifest up to `target_hours`.
+    """
+    root = Path(data_root)
+    root.mkdir(parents=True, exist_ok=True)
+    manifest_path = root / f"manifest_{subset}_{int(round(target_hours))}h_{sample_rate}hz.jsonl"
+    target_sec = target_hours * 3600.0
+
+    existing_entries, collected_sec = _read_ready_manifest(manifest_path)
+    if collected_sec >= target_sec * 0.995:
+        print(
+            f"[HiFiTTS-2] Ready: {len(existing_entries):,} utterances "
+            f"({collected_sec / 3600.0:.2f}h) at {manifest_path}",
+            flush=True,
+        )
+        return manifest_path
+
+    _ensure_cli_tools(("aria2c", "ffmpeg", "curl"))
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError("ffmpeg is required to transcode HiFiTTS-2 LibriVox MP3 chapters.")
+
+    chapters_json = root / f"chapters_{subset}.json"
+    hf_url = f"{HIFITTS2_HF_BASE}/{subset}/chapters_{subset}.json"
+    if not chapters_json.exists() or chapters_json.stat().st_size == 0:
+        print(f"[HiFiTTS-2] Downloading chapter metadata from {hf_url} ...", flush=True)
+        _download_file_fast(hf_url, chapters_json)
+
+    print(f"[HiFiTTS-2] Indexing {chapters_json.name} ...", flush=True)
+    chapter_index = _index_hifitts2_chapters(chapters_json)
+    rng = random.Random(seed)
+    rng.shuffle(chapter_index)
+
+    audio_dir = root / f"chapters_{sample_rate}hz"
+    tmp_dir = root / "_tmp_mp3"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    done_chapters = {e["chapter_rel"] for e in existing_entries}
+    ffmpeg_workers = max(1, min(os.cpu_count() or 8, download_workers))
+    cursor = 0
+
+    with open(chapters_json, "rb") as ch_f, open(manifest_path, "a", encoding="utf-8") as mf:
+        pbar = tqdm(
+            total=target_hours,
+            initial=collected_sec / 3600.0,
+            unit="h",
+            desc=f"HiFiTTS-2 ({subset} -> {sample_rate}Hz)",
+            dynamic_ncols=True,
+        )
+        while collected_sec < target_sec and cursor < len(chapter_index):
+            batch_recs: List[Dict] = []
+            batch_sec_est = 0.0
+            remaining_sec = target_sec - collected_sec
+            # Fetch a chunk of chapters (capped by batch_chapters and remaining needed + 25% margin)
+            while (
+                cursor < len(chapter_index)
+                and len(batch_recs) < batch_chapters
+                and batch_sec_est < max(remaining_sec * 1.25, 3600.0)
+            ):
+                byte_off, est_dur = chapter_index[cursor]
+                cursor += 1
+                ch_f.seek(byte_off)
+                rec = json.loads(ch_f.readline())
+                rel = rec.get("chapter_filepath", "")
+                if not rel or rel in done_chapters:
+                    continue
+                batch_recs.append(rec)
+                batch_sec_est += est_dur
+
+            if not batch_recs:
+                break
+
+            to_download: List[Tuple[str, Path]] = []
+            jobs: List[Tuple[Dict, Path, Path]] = []
+            for idx_in_batch, rec in enumerate(batch_recs):
+                rel = rec["chapter_filepath"]
+                flac_path = audio_dir / rel
+                mp3_path = tmp_dir / f"b{cursor}_{idx_in_batch}.mp3"
+                jobs.append((rec, mp3_path, flac_path))
+                if not (flac_path.exists() and flac_path.stat().st_size > 1024):
+                    to_download.append((_normalize_archive_url(rec["url"]), mp3_path))
+
+            _download_batch_aria2(to_download, max_concurrent=download_workers)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=ffmpeg_workers) as pool:
+                fut_to_job = {
+                    pool.submit(_transcode_chapter_mp3, mp3_p, flac_p, sample_rate): (rec, flac_p)
+                    for rec, mp3_p, flac_p in jobs
+                }
+                for fut in concurrent.futures.as_completed(fut_to_job):
+                    rec, flac_p = fut_to_job[fut]
+                    actual_dur = fut.result()
+                    if actual_dur is None:
+                        continue
+                    rel = rec["chapter_filepath"]
+                    if rel in done_chapters:
+                        continue
+                    utts = rec.get("utterances", [])
+                    valid_utts = [
+                        (float(u["offset"]), float(u["duration"]))
+                        for u in utts
+                        if float(u["duration"]) > 0.5 and float(u["offset"]) < actual_dur - 0.5
+                    ]
+                    if not valid_utts:
+                        continue
+                    span_start = min(o for o, _ in valid_utts)
+                    span_end = min(actual_dur, max(o + d for o, d in valid_utts))
+                    added_sec = 0.0
+                    for off, dur in valid_utts:
+                        clamped_dur = min(dur, max(0.0, actual_dur - off))
+                        if clamped_dur <= 0.5:
+                            continue
+                        entry = {
+                            "chapter_rel": rel,
+                            "chapter_path": str(flac_p),
+                            "offset": off,
+                            "duration": clamped_dur,
+                            "span_start": span_start,
+                            "span_end": span_end,
+                        }
+                        mf.write(json.dumps(entry) + "\n")
+                        added_sec += clamped_dur
+                    mf.flush()
+                    done_chapters.add(rel)
+                    collected_sec += added_sec
+                    pbar.update(added_sec / 3600.0)
+                    if collected_sec >= target_sec:
+                        break
+        pbar.close()
+
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    print(
+        f"[HiFiTTS-2] Finished preparing {collected_sec / 3600.0:.2f}h "
+        f"({len(done_chapters):,} chapters) -> {manifest_path}",
+        flush=True,
+    )
+    return manifest_path
 
 
 def has_audio_files(data_root: str) -> bool:
@@ -75,23 +466,10 @@ def fast_download_librispeech(data_root: str, subset: str = "train-clean-360") -
         return
     root.mkdir(parents=True, exist_ok=True)
 
+    _ensure_cli_tools(("aria2c", "pigz"))
     if shutil.which("aria2c") is None or shutil.which("pigz") is None:
-        try:
-            subprocess.run(
-                ["apt-get", "update", "-qq"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            subprocess.run(
-                ["apt-get", "install", "-y", "-qq", "aria2", "pigz"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            download_librispeech(data_root, subset)
-            return
+        download_librispeech(data_root, subset)
+        return
 
     archive_name = f"{subset}.tar.gz"
     archive_path = root / archive_name
@@ -147,18 +525,37 @@ def split_files(files: List[str], val_size: int, seed: int) -> Tuple[List[str], 
     return train_files, val_files
 
 
-def load_waveform(path: str, target_sr: int) -> torch.Tensor:
-    if sf is not None:
-        data, sr = sf.read(path, dtype="float32", always_2d=True)
-        wav = torch.from_numpy(data.T)
-    else:
-        wav, sr = torchaudio.load(path)
-        wav = wav.float()
-    if wav.size(0) > 1:
-        wav = wav.mean(dim=0, keepdim=True)
-    if sr != target_sr:
-        wav = torchaudio.functional.resample(wav, sr, target_sr)
-    return wav.squeeze(0)
+def split_hifitts2_entries(
+    entries: List[Dict],
+    val_size: int,
+    seed: int,
+) -> Tuple[List[Dict], List[Dict]]:
+    """Split HiFiTTS-2 utterances by chapter so validation chapters never leak into training."""
+    by_chapter: Dict[str, List[Dict]] = {}
+    for e in entries:
+        by_chapter.setdefault(e["chapter_path"], []).append(e)
+    chapters = sorted(by_chapter.keys())
+    rng = random.Random(seed)
+    rng.shuffle(chapters)
+
+    val_count = max(10, val_size)
+    val_entries: List[Dict] = []
+    val_chapters = set()
+    for ch in chapters:
+        if len(val_entries) >= val_count:
+            break
+        val_chapters.add(ch)
+        val_entries.extend(by_chapter[ch])
+
+    if len(val_chapters) >= len(chapters):
+        # Fallback for tiny synthetic smoke tests with 1 chapter
+        flat = list(entries)
+        rng.shuffle(flat)
+        split_at = min(max(1, val_size), max(1, len(flat) - 1))
+        return flat[split_at:], flat[:split_at]
+
+    train_entries = [e for ch in chapters if ch not in val_chapters for e in by_chapter[ch]]
+    return train_entries, val_entries[: max(val_count, len(val_entries))]
 
 
 def load_waveform_crop(
@@ -205,6 +602,65 @@ def load_waveform_crop(
     return wav
 
 
+def load_chapter_segment_crop(
+    chapter_path: str,
+    offset_sec: float,
+    duration_sec: float,
+    span_start_sec: float,
+    span_end_sec: float,
+    target_sr: int,
+    crop_samples: int,
+    is_train: bool,
+) -> torch.Tensor:
+    """Fast O(1)-seek crop directly inside a pre-transcoded HiFiTTS-2 chapter FLAC."""
+    crop_sec = float(crop_samples) / float(target_sr)
+    if duration_sec >= crop_sec:
+        if is_train:
+            seg_start = offset_sec + random.random() * (duration_sec - crop_sec)
+        else:
+            seg_start = offset_sec + 0.5 * (duration_sec - crop_sec)
+        seg_dur = crop_sec
+    else:
+        # Extend within the chapter's clean speech span to avoid unnecessary zero-padding
+        max_start = max(span_start_sec, span_end_sec - crop_sec)
+        seg_start = min(max(offset_sec, span_start_sec), max_start)
+        seg_dur = min(crop_sec, max(0.0, span_end_sec - seg_start))
+
+    if sf is not None:
+        with sf.SoundFile(chapter_path) as f:
+            sr = f.samplerate
+            total_frames = f.frames
+            start_frame = min(max(0, int(round(seg_start * sr))), max(0, total_frames - 1))
+            needed = (
+                crop_samples
+                if sr == target_sr
+                else int(math.ceil(crop_samples * sr / target_sr)) + 16
+            )
+            max_avail = max(0, total_frames - start_frame)
+            read_frames = min(needed, max_avail, max(1, int(math.ceil(seg_dur * sr)) + 16))
+            f.seek(start_frame)
+            data = f.read(read_frames, dtype="float32", always_2d=True)
+        wav = torch.from_numpy(data.T)
+    else:
+        wav, sr = torchaudio.load(chapter_path)
+        wav = wav.float()
+        start_frame = int(round(seg_start * sr))
+        end_frame = int(round((seg_start + seg_dur) * sr))
+        wav = wav[:, start_frame:end_frame]
+
+    if wav.size(0) > 1:
+        wav = wav.mean(dim=0, keepdim=True)
+    if sr != target_sr:
+        wav = torchaudio.functional.resample(wav, sr, target_sr)
+    wav = wav.squeeze(0)
+    length = wav.size(0)
+    if length > crop_samples:
+        wav = wav[:crop_samples]
+    elif length < crop_samples:
+        wav = F.pad(wav, (0, crop_samples - length))
+    return wav
+
+
 class LibriSpeechCropDataset(Dataset):
     def __init__(
         self,
@@ -234,30 +690,125 @@ class LibriSpeechCropDataset(Dataset):
         return wav.unsqueeze(0)
 
 
+class HiFiTTS2CropDataset(Dataset):
+    """High-throughput seekable chapter dataset for nvidia/hifitts-2."""
+
+    def __init__(
+        self,
+        entries: List[Dict],
+        sample_rate: int = 16000,
+        crop_samples: int = 128000,
+        is_train: bool = True,
+    ):
+        # Store compact parallel tuples to avoid Python dict refcount CoW bloat across workers
+        self.paths: List[str] = [e["chapter_path"] for e in entries]
+        self.offsets: List[float] = [float(e["offset"]) for e in entries]
+        self.durations: List[float] = [float(e["duration"]) for e in entries]
+        self.span_starts: List[float] = [float(e.get("span_start", e["offset"])) for e in entries]
+        self.span_ends: List[float] = [
+            float(e.get("span_end", float(e["offset"]) + float(e["duration"]))) for e in entries
+        ]
+        self.sample_rate = sample_rate
+        self.crop_samples = crop_samples
+        self.is_train = is_train
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        wav = load_chapter_segment_crop(
+            chapter_path=self.paths[idx],
+            offset_sec=self.offsets[idx],
+            duration_sec=self.durations[idx],
+            span_start_sec=self.span_starts[idx],
+            span_end_sec=self.span_ends[idx],
+            target_sr=self.sample_rate,
+            crop_samples=self.crop_samples,
+            is_train=self.is_train,
+        )
+        peak = wav.abs().max()
+        if peak > 1e-6:
+            wav = wav / peak
+        return wav.unsqueeze(0)
+
+
+def _find_hifitts2_manifest(cfg) -> Path:
+    root = Path(cfg.data_root)
+    expected = root / f"manifest_{cfg.hifitts2_subset}_{int(round(cfg.target_hours))}h_{cfg.sample_rate}hz.jsonl"
+    if expected.exists():
+        return expected
+    candidates = sorted(root.glob("manifest_*.jsonl"))
+    if candidates:
+        return candidates[-1]
+    raise FileNotFoundError(
+        f"No HiFiTTS-2 manifest found in {root}. Run with --download to prepare {cfg.target_hours}h."
+    )
+
+
 def create_dataloaders(
     cfg,
     rank: int,
     world_size: int,
-) -> Tuple[DataLoader, Optional[DistributedSampler], LibriSpeechCropDataset]:
-    if cfg.download:
+) -> Tuple[DataLoader, Optional[DistributedSampler], Dataset]:
+    dataset_name = getattr(cfg, "dataset", "hifitts2").lower()
+
+    if dataset_name in ("hifitts2", "hifitts-2", "nvidia/hifitts-2"):
+        if cfg.download:
+            if rank == 0:
+                fast_download_hifitts2(
+                    data_root=cfg.data_root,
+                    subset=cfg.hifitts2_subset,
+                    target_hours=cfg.target_hours,
+                    sample_rate=cfg.sample_rate,
+                    seed=cfg.split_seed,
+                    download_workers=cfg.download_workers,
+                )
+            if world_size > 1 and dist.is_available() and dist.is_initialized():
+                dist.barrier()
+        manifest_path = _find_hifitts2_manifest(cfg)
+        entries, total_sec = _read_ready_manifest(manifest_path)
+        if not entries:
+            raise RuntimeError(f"HiFiTTS-2 manifest is empty: {manifest_path}")
+        train_entries, val_entries = split_hifitts2_entries(entries, cfg.val_size, cfg.split_seed)
+        train_ds: Dataset = HiFiTTS2CropDataset(
+            entries=train_entries,
+            sample_rate=cfg.sample_rate,
+            crop_samples=cfg.crop_samples,
+            is_train=True,
+        )
+        val_ds: Dataset = HiFiTTS2CropDataset(
+            entries=val_entries,
+            sample_rate=cfg.sample_rate,
+            crop_samples=cfg.crop_samples,
+            is_train=False,
+        )
         if rank == 0:
-            fast_download_librispeech(cfg.data_root, cfg.subset)
-        if world_size > 1 and dist.is_available() and dist.is_initialized():
-            dist.barrier()
-    all_files = discover_audio_files(cfg.data_root, cfg.subset)
-    train_files, val_files = split_files(all_files, cfg.val_size, cfg.split_seed)
-    train_ds = LibriSpeechCropDataset(
-        files=train_files,
-        sample_rate=cfg.sample_rate,
-        crop_samples=cfg.crop_samples,
-        is_train=True,
-    )
-    val_ds = LibriSpeechCropDataset(
-        files=val_files,
-        sample_rate=cfg.sample_rate,
-        crop_samples=cfg.crop_samples,
-        is_train=False,
-    )
+            print(
+                f"[HiFiTTS-2] Loaded {len(train_entries):,} train / {len(val_entries):,} val utterances "
+                f"({total_sec / 3600.0:.2f}h total) from {manifest_path.name}",
+                flush=True,
+            )
+    else:
+        if cfg.download:
+            if rank == 0:
+                fast_download_librispeech(cfg.data_root, cfg.subset)
+            if world_size > 1 and dist.is_available() and dist.is_initialized():
+                dist.barrier()
+        all_files = discover_audio_files(cfg.data_root, cfg.subset)
+        train_files, val_files = split_files(all_files, cfg.val_size, cfg.split_seed)
+        train_ds = LibriSpeechCropDataset(
+            files=train_files,
+            sample_rate=cfg.sample_rate,
+            crop_samples=cfg.crop_samples,
+            is_train=True,
+        )
+        val_ds = LibriSpeechCropDataset(
+            files=val_files,
+            sample_rate=cfg.sample_rate,
+            crop_samples=cfg.crop_samples,
+            is_train=False,
+        )
+
     train_sampler = (
         DistributedSampler(
             train_ds,
@@ -286,6 +837,6 @@ def create_dataloaders(
     return train_loader, train_sampler, val_ds
 
 
-def get_fixed_val_batch(val_ds: LibriSpeechCropDataset, num_samples: int) -> torch.Tensor:
+def get_fixed_val_batch(val_ds: Dataset, num_samples: int) -> torch.Tensor:
     count = min(num_samples, len(val_ds))
     return torch.stack([val_ds[i] for i in range(count)], dim=0)
