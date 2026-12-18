@@ -43,7 +43,7 @@ class TrainConfig:
     warmup_steps: int = 200
     grad_clip: float = 1.0
     pred_weight: float = 1.0
-    sigreg_weight: float = 0.1
+    sigreg_weight: float = 0.05
     sigreg_num_slices: int = 1024
     sigreg_num_knots: int = 17
     sigreg_t_max: float = 3.0
