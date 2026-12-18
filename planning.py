@@ -340,9 +340,9 @@ def run_planning_eval(
         log_payload = dict(metrics)
         if latent_fig is not None:
             log_payload["latents/clusters_32d"] = wandb.Image(latent_fig)
-        gt_np = val_wavs_eval.detach().cpu().numpy()
-        recon_np = wav_recon.detach().cpu().numpy()
-        planned_np = wav_planned.detach().cpu().numpy()
+        gt_np = val_wavs_eval.detach().float().cpu().numpy()
+        recon_np = wav_recon.detach().float().cpu().numpy()
+        planned_np = wav_planned.detach().float().cpu().numpy()
         for i in range(gt_np.shape[0]):
             log_payload[f"plan/sample_{i}/gt"] = wandb.Audio(
                 np.clip(gt_np[i, 0], -1.0, 1.0),

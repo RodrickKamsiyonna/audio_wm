@@ -474,30 +474,6 @@ def train(cfg: TrainConfig) -> None:
                     pbar.set_postfix(last_postfix, refresh=False)
                     pbar.update(1)
 
-            if cfg.eval_every > 0 and step % cfg.eval_every == 0:
-                if is_main:
-                    plan_metrics = run_planning_eval(
-                        raw_model,
-                        fixed_val_wavs,
-                        cfg,
-                        step,
-                        device,
-                        wandb_run=wandb_run,
-                        save_dir=ckpt_dir,
-                    )
-                    tqdm.write(
-                        f"[Step {step}] Plan goal_mse={plan_metrics['plan/goal_mse']:.4f} "
-                        f"traj_mse={plan_metrics['plan/traj_mse']:.4f} "
-                        f"action_norm={plan_metrics['plan/action_norm']:.4f} | "
-                        f"Latents eff_rank={plan_metrics['latents/effective_rank']:.1f}/{cfg.latent_dim} "
-                        f"sil_k40={plan_metrics['latents/silhouette_k40']:.3f} "
-                        f"cross_clip_mix={plan_metrics['latents/cross_batch_mix']:.2f}"
-                    )
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
-                if world_size > 1:
-                    dist.barrier()
-
             if cfg.save_every > 0 and step % cfg.save_every == 0:
                 if is_main:
                     save_checkpoint(
@@ -525,6 +501,30 @@ def train(cfg: TrainConfig) -> None:
                         cfg,
                     )
                     prune_old_checkpoints(ckpt_dir, cfg.max_checkpoints)
+                if world_size > 1:
+                    dist.barrier()
+
+            if cfg.eval_every > 0 and step % cfg.eval_every == 0:
+                if is_main:
+                    plan_metrics = run_planning_eval(
+                        raw_model,
+                        fixed_val_wavs,
+                        cfg,
+                        step,
+                        device,
+                        wandb_run=wandb_run,
+                        save_dir=ckpt_dir,
+                    )
+                    tqdm.write(
+                        f"[Step {step}] Plan goal_mse={plan_metrics['plan/goal_mse']:.4f} "
+                        f"traj_mse={plan_metrics['plan/traj_mse']:.4f} "
+                        f"action_norm={plan_metrics['plan/action_norm']:.4f} | "
+                        f"Latents eff_rank={plan_metrics['latents/effective_rank']:.1f}/{cfg.latent_dim} "
+                        f"sil_k40={plan_metrics['latents/silhouette_k40']:.3f} "
+                        f"cross_clip_mix={plan_metrics['latents/cross_batch_mix']:.2f}"
+                    )
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
                 if world_size > 1:
                     dist.barrier()
 
