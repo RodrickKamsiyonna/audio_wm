@@ -13,7 +13,7 @@ def _round_up_multiple(val: int, multiple: int = 64) -> int:
 
 
 class RMSNorm(nn.Module):
-    """RMSNorm as used in CALM / Mimi / Moshi Transformers."""
+    """RMSNorm as used in CALM / Moshi backbone Transformers (Mimi VAE uses LayerNorm)."""
 
     def __init__(self, dim: int, eps: float = 1e-6, elementwise_affine: bool = True):
         super().__init__()
@@ -45,7 +45,7 @@ class LayerScale(nn.Module):
 
 
 class SwiGLUFFN(nn.Module):
-    """SiLU-gated MLP (SwiGLU) matching CALM Transformer FFN blocks."""
+    """SiLU-gated MLP (SwiGLU) matching CALM backbone Transformer FFN blocks."""
 
     def __init__(self, d_model: int, mlp_ratio: float = 4.0):
         super().__init__()
@@ -210,7 +210,7 @@ class CausalSelfAttention(nn.Module):
 
 
 class CausalTransformerBlock(nn.Module):
-    """Mimi / CALM VAE bottleneck causal Transformer block (RMSNorm + RoPE + SwiGLU + LayerScale)."""
+    """Mimi / CALM-inspired causal Transformer block (RMSNorm + RoPE + SwiGLU + LayerScale; Mimi uses LayerNorm + GELU)."""
 
     def __init__(
         self,
@@ -233,6 +233,14 @@ class CausalTransformerBlock(nn.Module):
         x = x + self.ls1(attn_out)
         x = x + self.ls2(self.mlp(self.norm2(x)))
         return x
+
+    def forward_streaming(
+        self, x: torch.Tensor, kv_cache: Optional[KVCacheType] = None
+    ) -> Tuple[torch.Tensor, KVCacheType]:
+        attn_out, new_cache = self.attn(self.norm1(x), kv_cache=kv_cache)
+        x = x + self.ls1(attn_out)
+        x = x + self.ls2(self.mlp(self.norm2(x)))
+        return x, new_cache
 
 
 class CausalConv1d(nn.Module):
@@ -267,6 +275,17 @@ class CausalConv1d(nn.Module):
             x = F.pad(x, (self.pad_left, 0))
         return self.conv(x)
 
+    def forward_streaming(
+        self, x: torch.Tensor, state: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if self.pad_left == 0:
+            return self.conv(x), None
+        if state is None:
+            state = x.new_zeros((x.size(0), x.size(1), self.pad_left))
+        x_cat = torch.cat([state, x], dim=-1)
+        y = self.conv(x_cat)
+        return y, x_cat[..., -self.pad_left :].contiguous()
+
 
 class CausalConvTranspose1d(nn.Module):
     """Causal transposed 1D convolution trimming right overhang (SEANet / Mimi)."""
@@ -297,6 +316,21 @@ class CausalConvTranspose1d(nn.Module):
             y = y[..., : -self.trim_right]
         return y
 
+    def forward_streaming(
+        self, x: torch.Tensor, state: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        y = self.conv_t(x)
+        if self.trim_right == 0:
+            return y, None
+        pt = self.trim_right
+        if state is not None:
+            y = y.clone()
+            y[..., :pt] = y[..., :pt] + state
+        for_partial = y[..., -pt:].clone()
+        if self.conv_t.bias is not None:
+            for_partial = for_partial - self.conv_t.bias[:, None]
+        return y[..., :-pt], for_partial
+
 
 class SEANetResBlock1d(nn.Module):
     """Causal dilated residual unit from SEANet / Mimi VAE."""
@@ -321,13 +355,27 @@ class SEANetResBlock1d(nn.Module):
             x = x + block(x)
         return x
 
+    def forward_streaming(
+        self, x: torch.Tensor, states: Optional[List[Optional[torch.Tensor]]] = None
+    ) -> Tuple[torch.Tensor, List[Optional[torch.Tensor]]]:
+        new_states: List[Optional[torch.Tensor]] = []
+        for idx, block in enumerate(self.blocks):
+            st = None if states is None else states[idx]
+            h = block[0](x)
+            h, new_st = block[1].forward_streaming(h, st)
+            h = block[2](h)
+            h = block[3](h)
+            x = x + h
+            new_states.append(new_st)
+        return x, new_states
+
 
 def _seanet_strides_for_12_5hz(sample_rate: int) -> Tuple[int, ...]:
     """Return 5 SEANet encoder strides yielding an exact 12.5 Hz latent frame rate."""
     if sample_rate == 16000:
         return (4, 4, 4, 4, 5)  # product = 1280 -> 16000 / 1280 = 12.5 Hz
     if sample_rate == 24000:
-        return (4, 4, 4, 5, 6)  # product = 1920 -> 24000 / 1920 = 12.5 Hz (CALM Table 13)
+        return (4, 4, 4, 5, 6)  # product = 1920 -> 24000 / 1920 = 12.5 Hz (CALM Table 10)
     raise ValueError(
         f"Unsupported sample_rate={sample_rate} for 12.5 Hz CALM VAE (expected 16000 or 24000)."
     )
@@ -613,6 +661,69 @@ class WaveformDecoder(nn.Module):
             nn.ELU(alpha=1.0),
             CausalConv1d(stages[-1][1], 1, kernel_size=7, stride=1),
         )
+        # Exact causal past receptive field (in 12.5 Hz subframes) of the SEANet stack.
+        # Used as a left halo during windowed training so SEANet avoids cold-start artifacts.
+        rf = 6  # out_head (k=7)
+        for _, _, s in reversed(stages):
+            rf += sum(2 * d for d in (1, 3))  # SEANetResBlock1d (k=3, dilations=(1, 3))
+            rf = (rf + 2 * s - 1) // s  # CausalConvTranspose1d (k=2*s, stride=s)
+        self.seanet_halo = rf + 2  # init_conv (k=3)
+
+    def init_streaming_state(self) -> Dict[str, object]:
+        return {
+            "kv_caches": [None] * len(self.transformer),
+            "init_conv": None,
+            "ups": [None] * len(self.ups),
+            "resblocks": [None] * len(self.resblocks),
+            "out_head": None,
+        }
+
+    def decode_streaming(
+        self,
+        u_chunk: torch.Tensor,
+        state: Optional[Dict[str, object]] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, object]]:
+        """Causally decode a chunk of either word-level (B, T_word, frame_group*D) or
+        subframe-level (B, T_sub, D) latents, maintaining exact KV and SEANet overlap state.
+        """
+        if state is None:
+            state = self.init_streaming_state()
+        b, t_in, c_in = u_chunk.shape
+        if c_in == self.latent_dim:
+            x = u_chunk
+        elif c_in == self.frame_group * self.latent_dim:
+            x = u_chunk.reshape(b, t_in * self.frame_group, self.latent_dim)
+        else:
+            raise ValueError(
+                f"Expected last dim {self.latent_dim} or {self.frame_group * self.latent_dim}, got {c_in}."
+            )
+        x = self.in_proj(x)
+        new_kv_caches: List[KVCacheType] = []
+        kv_caches = state["kv_caches"]  # type: ignore[assignment]
+        for idx, block in enumerate(self.transformer):
+            x, new_cache = block.forward_streaming(x, kv_cache=kv_caches[idx])  # type: ignore[index]
+            new_kv_caches.append(new_cache)
+        x = self.post_norm(x).transpose(1, 2)
+        x, init_state = self.init_conv.forward_streaming(x, state["init_conv"])  # type: ignore[arg-type]
+        new_up_states: List[Optional[torch.Tensor]] = []
+        new_res_states: List[List[Optional[torch.Tensor]]] = []
+        up_states = state["ups"]  # type: ignore[assignment]
+        res_states = state["resblocks"]  # type: ignore[assignment]
+        for idx, (up, res) in enumerate(zip(self.ups, self.resblocks)):
+            x = up[0](x)
+            x, up_st = up[1].forward_streaming(x, up_states[idx])  # type: ignore[index]
+            x, res_st = res.forward_streaming(x, res_states[idx])  # type: ignore[index]
+            new_up_states.append(up_st)
+            new_res_states.append(res_st)
+        x = self.out_head[0](x)
+        wav, out_state = self.out_head[1].forward_streaming(x, state["out_head"])  # type: ignore[arg-type]
+        return wav, {
+            "kv_caches": new_kv_caches,
+            "init_conv": init_state,
+            "ups": new_up_states,
+            "resblocks": new_res_states,
+            "out_head": out_state,
+        }
 
     def forward(
         self,
@@ -629,19 +740,29 @@ class WaveformDecoder(nn.Module):
             else:
                 x = block(x)
         x = self.post_norm(x)  # (B, T_word * frame_group, vae_d_model)
+        trim_samples = 0
         if frame_starts is not None and 0 < decode_frames < t_word:
+            halo = self.seanet_halo
+            x_pad = F.pad(x, (0, 0, halo, 0))  # (B, halo + T_sub, vae_d_model)
             batch_idx = torch.arange(b, device=u.device)[:, None]
             sub_len = decode_frames * self.frame_group
             sub_idx = (
                 frame_starts[:, None] * self.frame_group
-                + torch.arange(sub_len, device=u.device)[None, :]
+                + torch.arange(halo + sub_len, device=u.device)[None, :]
             )
-            x = x[batch_idx, sub_idx]
-        x = x.transpose(1, 2)  # (B, vae_d_model, sub_len or T_word * frame_group)
+            x = x_pad[batch_idx, sub_idx]
+            trim_samples = halo * self.subframe_stride
+        x = x.transpose(1, 2)  # (B, vae_d_model, (halo + sub_len) or T_word * frame_group)
         x = self.init_conv(x)
         for up, res in zip(self.ups, self.resblocks):
-            x = res(up(x))
-        return self.out_head(x)
+            if self.grad_checkpoint and self.training:
+                x = grad_ckpt(lambda inp, u_fn=up, r_fn=res: r_fn(u_fn(inp)), x, use_reentrant=False)
+            else:
+                x = res(up(x))
+        wav = self.out_head(x)
+        if trim_samples > 0:
+            wav = wav[..., trim_samples:]
+        return wav
 
 
 class AudioWorldModel(nn.Module):

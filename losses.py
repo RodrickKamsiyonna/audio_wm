@@ -393,8 +393,13 @@ class AudioWorldModelLoss(nn.Module):
         sigreg_loss = self.sigreg(outputs["u"])
         kl_loss = self.kl(outputs["mu"], outputs["logvar"])
         kl_weight = self.kl.get_weight(step)
-        stft_loss, mel_loss = self.spec_recon(outputs["wav_recon"], wav_target)
-        recon_loss = stft_loss + mel_loss
+        if self.recon_weight > 0.0:
+            stft_loss, mel_loss = self.spec_recon(outputs["wav_recon"], wav_target)
+            recon_loss = stft_loss + mel_loss
+        else:
+            with torch.no_grad():
+                stft_loss, mel_loss = self.spec_recon(outputs["wav_recon"].detach(), wav_target)
+                recon_loss = stft_loss + mel_loss
         if gan_scale > 0.0 and logits_fake is not None and fmaps_real is not None and fmaps_fake is not None:
             adv_loss = generator_hinge_loss(logits_fake)
             feat_loss = feature_matching_loss(fmaps_real, fmaps_fake)
@@ -405,10 +410,14 @@ class AudioWorldModelLoss(nn.Module):
             self.pred_weight * pred_loss
             + self.sigreg_weight * sigreg_loss
             + kl_weight * kl_loss
-            + self.recon_weight * recon_loss
             + (self.adv_weight * gan_scale) * adv_loss
             + (self.feat_weight * gan_scale) * feat_loss
         )
+        if self.recon_weight > 0.0:
+            total_loss = total_loss + self.recon_weight * recon_loss
+        elif gan_scale <= 0.0:
+            # Keep decoder parameters attached to the autograd graph for DDP if both recon and GAN are off.
+            total_loss = total_loss + 0.0 * outputs["wav_recon"].float().sum()
         metrics = {
             "total": total_loss.detach(),
             "pred": pred_loss.detach(),
