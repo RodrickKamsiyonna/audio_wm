@@ -69,6 +69,9 @@ class TrainConfig:
     plan_steps: int = 150
     plan_lr: float = 0.05
     plan_prior_weight: float = 1e-3
+    asr_probe_path: str = ""
+    asr_probe_max_new_tokens: int = 128
+    asr_probe_decode_reencoded: bool = False
     seed: int = 42
     resume: bool = False
     resume_path: str = ""

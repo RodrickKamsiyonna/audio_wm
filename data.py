@@ -599,16 +599,21 @@ def fast_download_hifitts2(
                     continue
                 utts = rec.get("utterances", [])
                 valid_utts = [
-                    (float(u["offset"]), float(u["duration"]))
+                    (
+                        float(u["offset"]),
+                        float(u["duration"]),
+                        str(u.get("audio_filepath", "")),
+                        str(u.get("normalized_text") or u.get("text") or ""),
+                    )
                     for u in utts
                     if float(u["duration"]) > 0.5 and float(u["offset"]) < actual_dur - 0.5
                 ]
                 if not valid_utts:
                     continue
-                span_start = min(o for o, _ in valid_utts)
-                span_end = min(actual_dur, max(o + d for o, d in valid_utts))
+                span_start = min(o for o, _, _, _ in valid_utts)
+                span_end = min(actual_dur, max(o + d for o, d, _, _ in valid_utts))
                 added_sec = 0.0
-                for off, dur in valid_utts:
+                for off, dur, audio_fp, utt_text in valid_utts:
                     clamped_dur = min(dur, max(0.0, actual_dur - off))
                     if clamped_dur <= 0.5:
                         continue
@@ -620,6 +625,10 @@ def fast_download_hifitts2(
                         "span_start": span_start,
                         "span_end": span_end,
                     }
+                    if audio_fp:
+                        entry["audio_filepath"] = audio_fp
+                    if utt_text:
+                        entry["text"] = utt_text
                     mf.write(json.dumps(entry) + "\n")
                     added_sec += clamped_dur
                 mf.flush()
@@ -1065,3 +1074,320 @@ def create_dataloaders(
 def get_fixed_val_batch(val_ds: Dataset, num_samples: int) -> torch.Tensor:
     count = min(num_samples, len(val_ds))
     return torch.stack([val_ds[i] for i in range(count)], dim=0)
+
+
+def load_librispeech_transcripts(files: List[str]) -> Dict[str, str]:
+    """Load LibriSpeech *.trans.txt transcripts keyed by utterance stem (e.g. '19-198-0000')."""
+    transcripts: Dict[str, str] = {}
+    seen_dirs = set()
+    for fpath in files:
+        parent = Path(fpath).parent
+        if parent in seen_dirs:
+            continue
+        seen_dirs.add(parent)
+        for trans_file in parent.glob("*.trans.txt"):
+            try:
+                with open(trans_file, "r", encoding="utf-8") as tf:
+                    for line in tf:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        parts = line.split(maxsplit=1)
+                        if len(parts) == 2:
+                            transcripts[parts[0]] = parts[1].strip()
+            except OSError:
+                continue
+    return transcripts
+
+
+def attach_hifitts2_transcripts(
+    entries: List[Dict],
+    data_root: str,
+    subset: str = "22khz",
+    download: bool = False,
+) -> List[Dict]:
+    """Attach ground-truth text transcripts to HiFiTTS-2 manifest entries.
+
+    Joins entries against nvidia/hifitts-2's utterance manifest (`manifest_{subset}.json`)
+    via `audio_filepath`. If an older manifest lacks `audio_filepath`, it first recovers
+    `audio_filepath` from `chapters_{subset}.json` using `(chapter_rel, offset)`.
+    """
+    if not entries:
+        return []
+    if all(bool(str(e.get("text", "")).strip()) for e in entries):
+        return entries
+
+    root = Path(data_root)
+    needed_fps = {str(e["audio_filepath"]) for e in entries if e.get("audio_filepath")}
+
+    # Backfill audio_filepath for manifests generated before audio_filepath was recorded
+    missing_fp_entries = [e for e in entries if not e.get("audio_filepath") and not str(e.get("text", "")).strip()]
+    if missing_fp_entries:
+        chapters_json = root / f"chapters_{subset}.json"
+        if not chapters_json.exists() and download:
+            hf_ch_url = f"{HIFITTS2_HF_BASE}/{subset}/chapters_{subset}.json"
+            print(f"[HiFiTTS-2] Downloading chapter metadata from {hf_ch_url} ...", flush=True)
+            _download_file_fast(hf_ch_url, chapters_json)
+        if chapters_json.exists():
+            needed_chapters = {str(e.get("chapter_rel", "")) for e in missing_fp_entries if e.get("chapter_rel")}
+            lookup_fp: Dict[Tuple[str, int], str] = {}
+            with open(chapters_json, "r", encoding="utf-8") as cf:
+                for raw in cf:
+                    if not raw.strip():
+                        continue
+                    try:
+                        rec = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    rel = str(rec.get("chapter_filepath", ""))
+                    if rel not in needed_chapters:
+                        continue
+                    for u in rec.get("utterances", []):
+                        afp = str(u.get("audio_filepath", ""))
+                        if afp:
+                            key = (rel, int(round(float(u.get("offset", 0.0)) * 100)))
+                            lookup_fp[key] = afp
+            for e in missing_fp_entries:
+                key = (str(e.get("chapter_rel", "")), int(round(float(e.get("offset", 0.0)) * 100)))
+                afp = lookup_fp.get(key)
+                if afp:
+                    e["audio_filepath"] = afp
+                    needed_fps.add(afp)
+
+    if not needed_fps:
+        return [e for e in entries if str(e.get("text", "")).strip()]
+
+    utt_manifest = root / f"manifest_{subset}.json"
+    if not utt_manifest.exists():
+        if download:
+            hf_url = f"{HIFITTS2_HF_BASE}/{subset}/manifest_{subset}.json"
+            print(f"[HiFiTTS-2] Downloading utterance transcripts from {hf_url} ...", flush=True)
+            _download_file_fast(hf_url, utt_manifest)
+        else:
+            raise FileNotFoundError(
+                f"HiFiTTS-2 transcript manifest not found at {utt_manifest}. "
+                f"Pass --download_transcripts (or download {HIFITTS2_HF_BASE}/{subset}/manifest_{subset}.json)."
+            )
+
+    fp_to_text: Dict[str, str] = {}
+    with open(utt_manifest, "r", encoding="utf-8") as mf:
+        for raw in mf:
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            afp = str(rec.get("audio_filepath", ""))
+            if afp in needed_fps:
+                txt = str(rec.get("normalized_text") or rec.get("text") or "").strip()
+                if txt:
+                    fp_to_text[afp] = txt
+                if len(fp_to_text) == len(needed_fps):
+                    break
+
+    enriched: List[Dict] = []
+    for e in entries:
+        txt = str(e.get("text", "")).strip()
+        if not txt:
+            afp = str(e.get("audio_filepath", ""))
+            txt = fp_to_text.get(afp, "")
+        if txt:
+            item = dict(e)
+            item["text"] = txt
+            enriched.append(item)
+    return enriched
+
+
+def load_utterance_waveform(
+    path: str,
+    target_sr: int,
+    offset_sec: Optional[float] = None,
+    duration_sec: Optional[float] = None,
+    max_samples: Optional[int] = None,
+) -> torch.Tensor:
+    """Load an exact utterance waveform (full file or chapter slice) at target_sr, peak-normalized."""
+    if sf is not None:
+        with sf.SoundFile(path) as f:
+            sr = f.samplerate
+            total_frames = f.frames
+            if offset_sec is not None:
+                start_frame = min(max(0, int(round(offset_sec * sr))), max(0, total_frames - 1))
+                f.seek(start_frame)
+            else:
+                start_frame = 0
+            max_avail = max(0, total_frames - start_frame)
+            if duration_sec is not None:
+                read_frames = min(max_avail, max(1, int(round(duration_sec * sr))))
+            elif max_samples is not None:
+                read_frames = min(
+                    max_avail,
+                    max_samples if sr == target_sr else int(math.ceil(max_samples * sr / target_sr)) + 16,
+                )
+            else:
+                read_frames = max_avail
+            data = f.read(read_frames, dtype="float32", always_2d=True)
+        wav = torch.from_numpy(data.T)
+    else:
+        wav, sr = torchaudio.load(path)
+        wav = wav.float()
+        if offset_sec is not None:
+            start_frame = int(round(offset_sec * sr))
+            end_frame = (
+                int(round((offset_sec + duration_sec) * sr))
+                if duration_sec is not None
+                else wav.size(-1)
+            )
+            wav = wav[:, start_frame:end_frame]
+
+    if wav.size(0) > 1:
+        wav = wav.mean(dim=0, keepdim=True)
+    if sr != target_sr:
+        wav = torchaudio.functional.resample(wav, sr, target_sr)
+    wav = wav.squeeze(0)
+    if max_samples is not None and wav.size(0) > max_samples:
+        wav = wav[:max_samples]
+    peak = wav.abs().max()
+    if peak > 1e-6:
+        wav = wav / peak
+    return wav
+
+
+class LibriSpeechASRDataset(Dataset):
+    """Full-utterance (waveform, transcript) dataset for LibriSpeech."""
+
+    def __init__(
+        self,
+        files: List[str],
+        sample_rate: int = 16000,
+        min_audio_sec: float = 0.5,
+        max_audio_sec: float = 20.0,
+    ):
+        transcripts = load_librispeech_transcripts(files)
+        self.items: List[Tuple[str, str]] = []
+        for fpath in files:
+            stem = Path(fpath).stem
+            txt = transcripts.get(stem, "").strip()
+            if not txt:
+                continue
+            dur = _get_flac_duration(Path(fpath))
+            if dur is not None and (dur < min_audio_sec or dur > max_audio_sec):
+                continue
+            self.items.append((fpath, txt))
+        self.sample_rate = sample_rate
+        self.max_samples = int(round(max_audio_sec * sample_rate))
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, str]:
+        path, text = self.items[idx]
+        wav = load_utterance_waveform(
+            path=path,
+            target_sr=self.sample_rate,
+            max_samples=self.max_samples,
+        )
+        return wav.unsqueeze(0), text
+
+
+class HiFiTTS2ASRDataset(Dataset):
+    """Utterance-level (waveform, transcript) dataset for HiFiTTS-2."""
+
+    def __init__(
+        self,
+        entries: List[Dict],
+        sample_rate: int = 16000,
+        min_audio_sec: float = 0.5,
+        max_audio_sec: float = 20.0,
+    ):
+        filtered = [
+            e
+            for e in entries
+            if str(e.get("text", "")).strip()
+            and min_audio_sec <= float(e.get("duration", 0.0)) <= max_audio_sec
+        ]
+        self.paths: List[str] = [str(e["chapter_path"]) for e in filtered]
+        self.offsets: List[float] = [float(e["offset"]) for e in filtered]
+        self.durations: List[float] = [float(e["duration"]) for e in filtered]
+        self.texts: List[str] = [str(e["text"]).strip() for e in filtered]
+        self.sample_rate = sample_rate
+        self.max_samples = int(round(max_audio_sec * sample_rate))
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, str]:
+        wav = load_utterance_waveform(
+            path=self.paths[idx],
+            target_sr=self.sample_rate,
+            offset_sec=self.offsets[idx],
+            duration_sec=self.durations[idx],
+            max_samples=self.max_samples,
+        )
+        return wav.unsqueeze(0), self.texts[idx]
+
+
+def create_asr_datasets(
+    dataset: str,
+    data_root: str,
+    subset: str = "train-clean-360",
+    hifitts2_subset: str = "22khz",
+    target_hours: float = 1500.0,
+    sample_rate: int = 16000,
+    val_size: int = 16,
+    split_seed: int = 42,
+    min_audio_sec: float = 0.5,
+    max_audio_sec: float = 20.0,
+    download_transcripts: bool = False,
+) -> Tuple[Dataset, Dataset]:
+    """Create utterance-level (audio, text) train/val datasets aligned with world-model splits."""
+    ds_name = dataset.lower()
+    if ds_name in ("hifitts2", "hifitts-2", "nvidia/hifitts-2"):
+        class _MiniCfg:
+            pass
+
+        mini = _MiniCfg()
+        mini.data_root = data_root
+        mini.hifitts2_subset = hifitts2_subset
+        mini.target_hours = target_hours
+        mini.sample_rate = sample_rate
+        manifest_path = _find_hifitts2_manifest(mini)
+        entries, _ = _read_ready_manifest(manifest_path)
+        if not entries:
+            raise RuntimeError(f"HiFiTTS-2 manifest is empty: {manifest_path}")
+        train_entries, val_entries = split_hifitts2_entries(entries, val_size, split_seed)
+        train_entries = attach_hifitts2_transcripts(
+            train_entries, data_root=data_root, subset=hifitts2_subset, download=download_transcripts
+        )
+        val_entries = attach_hifitts2_transcripts(
+            val_entries, data_root=data_root, subset=hifitts2_subset, download=download_transcripts
+        )
+        train_ds: Dataset = HiFiTTS2ASRDataset(
+            entries=train_entries,
+            sample_rate=sample_rate,
+            min_audio_sec=min_audio_sec,
+            max_audio_sec=max_audio_sec,
+        )
+        val_ds: Dataset = HiFiTTS2ASRDataset(
+            entries=val_entries,
+            sample_rate=sample_rate,
+            min_audio_sec=min_audio_sec,
+            max_audio_sec=max_audio_sec,
+        )
+        return train_ds, val_ds
+
+    all_files = discover_audio_files(data_root, subset)
+    train_files, val_files = split_files(all_files, val_size, split_seed)
+    train_ds = LibriSpeechASRDataset(
+        files=train_files,
+        sample_rate=sample_rate,
+        min_audio_sec=min_audio_sec,
+        max_audio_sec=max_audio_sec,
+    )
+    val_ds = LibriSpeechASRDataset(
+        files=val_files,
+        sample_rate=sample_rate,
+        min_audio_sec=min_audio_sec,
+        max_audio_sec=max_audio_sec,
+    )
+    return train_ds, val_ds

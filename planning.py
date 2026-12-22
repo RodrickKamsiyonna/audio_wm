@@ -1,5 +1,6 @@
+import json
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -239,6 +240,7 @@ def run_planning_eval(
     device: torch.device,
     wandb_run: Optional[object] = None,
     save_dir: Optional[Path] = None,
+    asr_probe: Optional[object] = None,
 ) -> Dict[str, float]:
     was_training = model.training
     prev_requires_grad = [p.requires_grad for p in model.parameters()]
@@ -336,6 +338,66 @@ def run_planning_eval(
         **latent_metrics,
     }
 
+    gt_texts: Optional[List[str]] = None
+    planned_texts: Optional[List[str]] = None
+    planned_reenc_texts: Optional[List[str]] = None
+    if asr_probe is not None:
+        from asr_probe import compute_wer_cer
+
+        max_new_tokens = int(getattr(cfg, "asr_probe_max_new_tokens", 128))
+        decode_reencoded = bool(getattr(cfg, "asr_probe_decode_reencoded", False))
+        gt_texts = asr_probe.transcribe_latents(u_true, max_new_tokens=max_new_tokens)
+        planned_texts = asr_probe.transcribe_latents(u_planned, max_new_tokens=max_new_tokens)
+        if decode_reencoded:
+            with torch.inference_mode():
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_bf16):
+                    u_planned_reenc = model.encoder(wav_planned)
+            planned_reenc_texts = asr_probe.transcribe_latents(
+                u_planned_reenc, max_new_tokens=max_new_tokens
+            )
+
+        plan_wer, plan_cer = compute_wer_cer(gt_texts, planned_texts)
+        metrics["plan/asr_wer_vs_gt"] = plan_wer
+        metrics["plan/asr_cer_vs_gt"] = plan_cer
+        if planned_reenc_texts is not None:
+            reenc_wer, reenc_cer = compute_wer_cer(gt_texts, planned_reenc_texts)
+            metrics["plan/asr_reenc_wer_vs_gt"] = reenc_wer
+            metrics["plan/asr_reenc_cer_vs_gt"] = reenc_cer
+
+        transcript_records = []
+        print(
+            f"[Step {step}] Planning Audio-to-Text (WER vs GT latents={plan_wer * 100:.2f}%, "
+            f"CER={plan_cer * 100:.2f}%):",
+            flush=True,
+        )
+        for i, (gt_t, pl_t) in enumerate(zip(gt_texts, planned_texts)):
+            rec = {
+                "sample": i,
+                "gt_latent_text": gt_t,
+                "planned_latent_text": pl_t,
+            }
+            line = f"  [Sample {i}] GT: {gt_t!r} | PLANNED: {pl_t!r}"
+            if planned_reenc_texts is not None:
+                rec["planned_audio_text"] = planned_reenc_texts[i]
+                line += f" | PLANNED_WAV: {planned_reenc_texts[i]!r}"
+            transcript_records.append(rec)
+            print(line, flush=True)
+
+        if save_dir is not None:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            json_path = save_dir / f"planning_transcripts_step_{step:07d}.json"
+            with open(json_path, "w", encoding="utf-8") as jf:
+                json.dump(
+                    {
+                        "step": step,
+                        "plan_wer_vs_gt": plan_wer,
+                        "plan_cer_vs_gt": plan_cer,
+                        "samples": transcript_records,
+                    },
+                    jf,
+                    indent=2,
+                )
+
     if wandb_run is not None and wandb is not None:
         log_payload = dict(metrics)
         if latent_fig is not None:
@@ -344,18 +406,34 @@ def run_planning_eval(
         recon_np = wav_recon.detach().float().cpu().numpy()
         planned_np = wav_planned.detach().float().cpu().numpy()
         for i in range(gt_np.shape[0]):
+            gt_cap = f"GT latent ASR: {gt_texts[i]}" if gt_texts is not None else None
+            pl_cap = f"Planned latent ASR: {planned_texts[i]}" if planned_texts is not None else None
             log_payload[f"plan/sample_{i}/gt"] = wandb.Audio(
                 np.clip(gt_np[i, 0], -1.0, 1.0),
                 sample_rate=cfg.sample_rate,
+                caption=gt_cap,
             )
             log_payload[f"plan/sample_{i}/recon"] = wandb.Audio(
                 np.clip(recon_np[i, 0], -1.0, 1.0),
                 sample_rate=cfg.sample_rate,
+                caption=gt_cap,
             )
             log_payload[f"plan/sample_{i}/planned"] = wandb.Audio(
                 np.clip(planned_np[i, 0], -1.0, 1.0),
                 sample_rate=cfg.sample_rate,
+                caption=pl_cap,
             )
+        if gt_texts is not None and planned_texts is not None:
+            cols = ["sample", "gt_latent_text", "planned_latent_text"]
+            if planned_reenc_texts is not None:
+                cols.append("planned_audio_text")
+            table = wandb.Table(columns=cols)
+            for i in range(len(gt_texts)):
+                row = [i, gt_texts[i], planned_texts[i]]
+                if planned_reenc_texts is not None:
+                    row.append(planned_reenc_texts[i])
+                table.add_data(*row)
+            log_payload["plan/transcripts"] = table
         wandb_run.log(log_payload, step=step)
 
     if latent_fig is not None and plt is not None:

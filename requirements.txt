@@ -6,3 +6,6 @@ soundfile
 wandb
 matplotlib
 scikit-learn
+transformers
+peft
+accelerate

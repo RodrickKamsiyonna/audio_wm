@@ -263,6 +263,21 @@ def train(cfg: TrainConfig) -> None:
             f"Model params: {total_params:,} | MS-STFTD params: {disc_params:,}"
         )
 
+    asr_probe = None
+    if is_main and cfg.asr_probe_path:
+        from asr_probe import QwenAudioProbe
+
+        asr_probe = QwenAudioProbe.from_checkpoint(
+            cfg.asr_probe_path,
+            device=device,
+            llm_dtype=amp_dtype if use_amp else torch.float32,
+        )
+        print(
+            f"[ASR Probe] Loaded {cfg.asr_probe_path} "
+            f"(model={asr_probe.probe_cfg.qwen_model}, mode={asr_probe.probe_cfg.latent_mode})",
+            flush=True,
+        )
+
     model.train()
     discriminator.train()
     stop_training = False
@@ -514,14 +529,21 @@ def train(cfg: TrainConfig) -> None:
                         device,
                         wandb_run=wandb_run,
                         save_dir=ckpt_dir,
+                        asr_probe=asr_probe,
                     )
+                    asr_str = ""
+                    if "plan/asr_wer_vs_gt" in plan_metrics:
+                        asr_str = (
+                            f" | PlanASR wer={plan_metrics['plan/asr_wer_vs_gt'] * 100:.1f}% "
+                            f"cer={plan_metrics['plan/asr_cer_vs_gt'] * 100:.1f}%"
+                        )
                     tqdm.write(
                         f"[Step {step}] Plan goal_mse={plan_metrics['plan/goal_mse']:.4f} "
                         f"traj_mse={plan_metrics['plan/traj_mse']:.4f} "
                         f"action_norm={plan_metrics['plan/action_norm']:.4f} | "
                         f"Latents eff_rank={plan_metrics['latents/effective_rank']:.1f}/{cfg.latent_dim} "
                         f"sil_k40={plan_metrics['latents/silhouette_k40']:.3f} "
-                        f"cross_clip_mix={plan_metrics['latents/cross_batch_mix']:.2f}"
+                        f"cross_clip_mix={plan_metrics['latents/cross_batch_mix']:.2f}{asr_str}"
                     )
                     if device.type == "cuda":
                         torch.cuda.empty_cache()
