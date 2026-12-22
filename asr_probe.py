@@ -13,7 +13,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
 from config import TrainConfig
@@ -125,7 +125,13 @@ class ProbeConfig:
 class AudioLatentProjector(nn.Module):
     """Maps continuous AudioEncoder latents into Qwen's token embedding space."""
 
-    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int):
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int,
+        out_dim: int,
+        target_embed_std: float = 0.02,
+    ):
         super().__init__()
         self.net = nn.Sequential(
             nn.LayerNorm(in_dim),
@@ -133,6 +139,11 @@ class AudioLatentProjector(nn.Module):
             nn.GELU(),
             nn.Linear(hidden_dim, out_dim),
         )
+        # Match Qwen's token embedding std at init so audio prefixes don't saturate attention
+        out_linear: nn.Linear = self.net[-1]  # type: ignore[assignment]
+        w_std = target_embed_std / math.sqrt(max(1.0, 0.5 * float(hidden_dim)))
+        nn.init.normal_(out_linear.weight, mean=0.0, std=w_std)
+        nn.init.zeros_(out_linear.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
@@ -200,6 +211,8 @@ class QwenAudioProbe(nn.Module):
         self.llm = llm
         embed_layer = self.llm.get_input_embeddings()
         self.llm_hidden_size = int(embed_layer.weight.shape[1])
+        embed_std = float(embed_layer.weight.detach().float().std().item())
+        embed_std = min(max(embed_std, 1e-3), 0.1)
 
         in_dim = (
             probe_cfg.latent_dim
@@ -211,6 +224,7 @@ class QwenAudioProbe(nn.Module):
             in_dim=in_dim,
             hidden_dim=probe_cfg.proj_hidden,
             out_dim=self.llm_hidden_size,
+            target_embed_std=embed_std,
         )
 
         prefix_ids = self.tokenizer.encode(probe_cfg.prompt_prefix, add_special_tokens=False)
@@ -490,8 +504,9 @@ def evaluate_asr_probe(
     max_samples: int = 128,
     max_new_tokens: int = 128,
     print_examples: int = 5,
+    split_name: str = "val",
 ) -> Tuple[Dict[str, float], List[Dict[str, str]]]:
-    """Evaluate frozen AudioEncoder + QwenAudioProbe on validation utterances (WER / CER)."""
+    """Evaluate frozen AudioEncoder + QwenAudioProbe on utterances (WER / CER)."""
     encoder.eval()
     probe.eval()
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -522,13 +537,15 @@ def evaluate_asr_probe(
             break
 
     wer, cer = compute_wer_cer(refs, hyps)
+    prefix = "asr_probe/" if split_name == "val" else f"asr_probe/{split_name}_"
     metrics = {
-        "asr_probe/wer": wer,
-        "asr_probe/cer": cer,
-        "asr_probe/num_samples": float(len(refs)),
+        f"{prefix}wer": wer,
+        f"{prefix}cer": cer,
+        f"{prefix}num_samples": float(len(refs)),
     }
     if print_examples > 0:
-        tqdm.write(f"[ASR Probe Eval] N={len(refs)} | WER={wer * 100:.2f}% | CER={cer * 100:.2f}%")
+        tag = "Eval" if split_name == "val" else f"{split_name.capitalize()} Sanity"
+        tqdm.write(f"[ASR Probe {tag}] N={len(refs)} | WER={wer * 100:.2f}% | CER={cer * 100:.2f}%")
         for idx, ex in enumerate(examples[:print_examples]):
             tqdm.write(f"  [{idx}] REF: {ex['ref']}")
             tqdm.write(f"  [{idx}] HYP: {ex['hyp']}")
@@ -574,10 +591,22 @@ def parse_probe_args() -> argparse.Namespace:
     p.add_argument("--proj_lr", type=float, default=1e-3)
     p.add_argument("--weight_decay", type=float, default=1e-2)
     p.add_argument("--warmup_steps", type=int, default=100)
+    p.add_argument(
+        "--proj_warmup_steps",
+        type=int,
+        default=200,
+        help="Steps to train projector-only with Qwen LoRA frozen before unfreezing LoRA (0 to disable).",
+    )
     p.add_argument("--grad_clip", type=float, default=1.0)
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--eval_every", type=int, default=500)
     p.add_argument("--eval_max_samples", type=int, default=128)
+    p.add_argument(
+        "--eval_train_samples",
+        type=int,
+        default=16,
+        help="Fixed train subset size evaluated alongside val to diagnose audio conditioning vs overfitting.",
+    )
     p.add_argument("--max_new_tokens", type=int, default=128)
     p.add_argument("--log_every", type=int, default=10)
     p.add_argument("--seed", type=int, default=42)
@@ -650,6 +679,18 @@ def main() -> None:
         collate_fn=collate_fn,
         drop_last=False,
     )
+    train_eval_loader = None
+    if args.eval_train_samples > 0 and len(train_ds) > 0:
+        n_tr_eval = min(args.eval_train_samples, len(train_ds))
+        train_eval_loader = DataLoader(
+            Subset(train_ds, list(range(n_tr_eval))),
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=(device.type == "cuda"),
+            collate_fn=collate_fn,
+            drop_last=False,
+        )
 
     if args.probe_ckpt:
         probe = QwenAudioProbe.from_checkpoint(
@@ -702,13 +743,63 @@ def main() -> None:
         grad_accum = max(1, args.grad_accum_steps)
         steps_per_epoch = max(1, math.ceil(len(train_loader) / grad_accum))
         total_steps = args.max_steps if args.max_steps > 0 else args.epochs * steps_per_epoch
+        proj_warmup = max(0, args.proj_warmup_steps) if lora_params else 0
 
-        def _lr_scale(curr_step: int) -> float:
-            if curr_step < args.warmup_steps:
-                return float(curr_step + 1) / float(max(1, args.warmup_steps))
-            prog = float(curr_step - args.warmup_steps) / float(max(1, total_steps - args.warmup_steps))
-            prog = min(max(prog, 0.0), 1.0)
+        lora_frozen = False
+        if proj_warmup > 0 and lora_params:
+            for p in lora_params:
+                p.requires_grad_(False)
+            lora_frozen = True
+            print(
+                f"[ASR Probe] Stage-1 projector warmup: freezing Qwen LoRA for first {proj_warmup} steps "
+                f"(total planned steps={total_steps})",
+                flush=True,
+            )
+
+        def _cosine_lr_scale(curr_step: int, start_step: int, warmup: int) -> float:
+            rel = curr_step - start_step
+            if rel < 0:
+                return 0.0
+            eff_warmup = min(max(1, warmup), max(1, (total_steps - start_step) // 2))
+            if rel < eff_warmup:
+                return float(rel + 1) / float(eff_warmup)
+            denom = max(1, total_steps - start_step - eff_warmup)
+            prog = min(max(float(rel - eff_warmup) / float(denom), 0.0), 1.0)
             return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+        def _run_eval(curr_step: int, tag_suffix: str) -> Dict[str, float]:
+            val_metrics, examples = evaluate_asr_probe(
+                encoder=encoder,
+                probe=probe,
+                val_loader=val_loader,
+                device=device,
+                max_samples=args.eval_max_samples,
+                max_new_tokens=args.max_new_tokens,
+                split_name="val",
+            )
+            all_metrics = dict(val_metrics)
+            train_examples: List[Dict[str, str]] = []
+            if train_eval_loader is not None:
+                tr_metrics, train_examples = evaluate_asr_probe(
+                    encoder=encoder,
+                    probe=probe,
+                    val_loader=train_eval_loader,
+                    device=device,
+                    max_samples=args.eval_train_samples,
+                    max_new_tokens=args.max_new_tokens,
+                    print_examples=2,
+                    split_name="train",
+                )
+                all_metrics.update(tr_metrics)
+            if wandb_run is not None:
+                wandb_run.log(all_metrics, step=curr_step)
+            with open(out_dir / f"val_examples_{tag_suffix}.json", "w", encoding="utf-8") as ef:
+                json.dump(
+                    {"metrics": all_metrics, "val_examples": examples, "train_examples": train_examples},
+                    ef,
+                    indent=2,
+                )
+            return all_metrics
 
         step = 0
         best_wer = float("inf")
@@ -722,6 +813,12 @@ def main() -> None:
             pbar = tqdm(train_loader, desc=f"ASR Probe Epoch {epoch + 1}/{args.epochs}", dynamic_ncols=True)
             num_batches = len(train_loader)
             for batch_idx, (wavs, wav_lengths, texts) in enumerate(pbar):
+                if lora_frozen and step >= proj_warmup:
+                    for p in lora_params:
+                        p.requires_grad_(True)
+                    lora_frozen = False
+                    tqdm.write(f"[ASR Probe] Step {step}: projector warmup complete — unfreezing Qwen LoRA")
+
                 wavs = wavs.to(device, non_blocking=True)
                 wav_lengths = wav_lengths.to(device, non_blocking=True)
                 with torch.no_grad():
@@ -742,33 +839,45 @@ def main() -> None:
                 micro += 1
 
                 if micro == grad_accum or is_last_in_epoch:
-                    scale = _lr_scale(step)
-                    optimizer.param_groups[0]["lr"] = args.proj_lr * scale
+                    proj_scale = _cosine_lr_scale(step, start_step=0, warmup=args.warmup_steps)
+                    proj_lr_curr = args.proj_lr * proj_scale
+                    optimizer.param_groups[0]["lr"] = proj_lr_curr
+                    lora_lr_curr = 0.0
                     if len(optimizer.param_groups) > 1:
-                        optimizer.param_groups[1]["lr"] = args.lr * scale
+                        if lora_frozen:
+                            optimizer.param_groups[1]["lr"] = 0.0
+                        else:
+                            lora_scale = _cosine_lr_scale(step, start_step=proj_warmup, warmup=args.warmup_steps)
+                            lora_lr_curr = args.lr * lora_scale
+                            optimizer.param_groups[1]["lr"] = lora_lr_curr
                     torch.nn.utils.clip_grad_norm_(probe.trainable_parameters(), args.grad_clip)
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
                     step += 1
 
                     if step % args.log_every == 0 or step == 1:
-                        pbar.set_postfix(step=step, loss=f"{accum_loss:.3f}", lr=f"{args.lr * scale:.2e}")
+                        stage = "proj" if lora_frozen else "full"
+                        pbar.set_postfix(
+                            step=step,
+                            stage=stage,
+                            loss=f"{accum_loss:.3f}",
+                            plr=f"{proj_lr_curr:.2e}",
+                            llr=f"{lora_lr_curr:.2e}",
+                        )
                         if wandb_run is not None:
-                            wandb_run.log({"asr_probe/train_loss": accum_loss, "asr_probe/lr": args.lr * scale}, step=step)
+                            wandb_run.log(
+                                {
+                                    "asr_probe/train_loss": accum_loss,
+                                    "asr_probe/proj_lr": proj_lr_curr,
+                                    "asr_probe/lora_lr": lora_lr_curr,
+                                },
+                                step=step,
+                            )
                     accum_loss = 0.0
                     micro = 0
 
                     if args.eval_every > 0 and step % args.eval_every == 0:
-                        val_metrics, examples = evaluate_asr_probe(
-                            encoder=encoder,
-                            probe=probe,
-                            val_loader=val_loader,
-                            device=device,
-                            max_samples=args.eval_max_samples,
-                            max_new_tokens=args.max_new_tokens,
-                        )
-                        if wandb_run is not None:
-                            wandb_run.log(val_metrics, step=step)
+                        val_metrics = _run_eval(step, f"step_{step:07d}")
                         meta = {
                             "step": step,
                             "epoch": epoch,
@@ -780,8 +889,6 @@ def main() -> None:
                         if val_metrics["asr_probe/wer"] < best_wer:
                             best_wer = val_metrics["asr_probe/wer"]
                             probe.save_checkpoint(out_dir / "best.pt", extra_meta=meta)
-                        with open(out_dir / f"val_examples_step_{step:07d}.json", "w", encoding="utf-8") as ef:
-                            json.dump({"metrics": val_metrics, "examples": examples}, ef, indent=2)
                         probe.train()
 
                     if args.max_steps > 0 and step >= args.max_steps:
@@ -792,14 +899,7 @@ def main() -> None:
                 break
 
         # Final eval + save
-        val_metrics, examples = evaluate_asr_probe(
-            encoder=encoder,
-            probe=probe,
-            val_loader=val_loader,
-            device=device,
-            max_samples=args.eval_max_samples,
-            max_new_tokens=args.max_new_tokens,
-        )
+        val_metrics = _run_eval(step, "final")
         meta = {
             "step": step,
             "wer": val_metrics["asr_probe/wer"],
@@ -808,11 +908,8 @@ def main() -> None:
         }
         probe.save_checkpoint(out_dir / "latest.pt", extra_meta=meta)
         if val_metrics["asr_probe/wer"] < best_wer:
+            best_wer = val_metrics["asr_probe/wer"]
             probe.save_checkpoint(out_dir / "best.pt", extra_meta=meta)
-        with open(out_dir / "val_examples_final.json", "w", encoding="utf-8") as ef:
-            json.dump({"metrics": val_metrics, "examples": examples}, ef, indent=2)
-        if wandb_run is not None:
-            wandb_run.log(val_metrics, step=step)
     else:
         val_metrics, examples = evaluate_asr_probe(
             encoder=encoder,
@@ -821,9 +918,28 @@ def main() -> None:
             device=device,
             max_samples=args.eval_max_samples,
             max_new_tokens=args.max_new_tokens,
+            split_name="val",
         )
+        all_metrics = dict(val_metrics)
+        train_examples = []
+        if train_eval_loader is not None:
+            tr_metrics, train_examples = evaluate_asr_probe(
+                encoder=encoder,
+                probe=probe,
+                val_loader=train_eval_loader,
+                device=device,
+                max_samples=args.eval_train_samples,
+                max_new_tokens=args.max_new_tokens,
+                print_examples=2,
+                split_name="train",
+            )
+            all_metrics.update(tr_metrics)
         with open(out_dir / "val_examples_eval.json", "w", encoding="utf-8") as ef:
-            json.dump({"metrics": val_metrics, "examples": examples}, ef, indent=2)
+            json.dump(
+                {"metrics": all_metrics, "val_examples": examples, "train_examples": train_examples},
+                ef,
+                indent=2,
+            )
 
     if args.eval_planning:
         from planning import run_planning_eval
