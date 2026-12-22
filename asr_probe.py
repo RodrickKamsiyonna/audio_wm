@@ -1,5 +1,6 @@
 import argparse
 from dataclasses import asdict, dataclass
+from functools import partial
 import json
 import math
 import os
@@ -630,7 +631,7 @@ def main() -> None:
     )
     print(f"[ASR Probe] Dataset={dataset} | train={len(train_ds):,} | val={len(val_ds):,}", flush=True)
 
-    collate_fn = lambda b: collate_audio_text(b, frame_stride=encoder.frame_stride)
+    collate_fn = partial(collate_audio_text, frame_stride=encoder.frame_stride)
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
