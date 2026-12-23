@@ -971,8 +971,10 @@ def _find_hifitts2_manifest(cfg) -> Path:
     expected = root / f"manifest_{cfg.hifitts2_subset}_{int(round(cfg.target_hours))}h_{cfg.sample_rate}hz.jsonl"
     if expected.exists():
         return expected
-    candidates = sorted(root.glob("manifest_*.jsonl"))
+    candidates = list(root.glob("manifest_*.jsonl"))
     if candidates:
+        # Prefer the largest manifest (avoids alphabetical sort picking '5h' over '200h')
+        candidates.sort(key=lambda p: (p.stat().st_size, p.name))
         return candidates[-1]
     raise FileNotFoundError(
         f"No HiFiTTS-2 manifest found in {root}. Run with --download to prepare {cfg.target_hours}h."
@@ -1352,9 +1354,14 @@ def create_asr_datasets(
         mini.target_hours = target_hours
         mini.sample_rate = sample_rate
         manifest_path = _find_hifitts2_manifest(mini)
-        entries, _ = _read_ready_manifest(manifest_path)
+        entries, total_sec = _read_ready_manifest(manifest_path)
         if not entries:
             raise RuntimeError(f"HiFiTTS-2 manifest is empty: {manifest_path}")
+        print(
+            f"[ASR Data] Using HiFiTTS-2 manifest: {manifest_path.name} "
+            f"({len(entries):,} raw utterances, {total_sec / 3600.0:.2f}h)",
+            flush=True,
+        )
         train_entries, val_entries = split_hifitts2_entries(entries, val_size, split_seed)
         train_entries = attach_hifitts2_transcripts(
             train_entries, data_root=data_root, subset=hifitts2_subset, download=download_transcripts
